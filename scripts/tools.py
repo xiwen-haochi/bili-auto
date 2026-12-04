@@ -505,11 +505,11 @@ async def main():
     # print(folders)
 
     # 入队列
-    await enqueue_ready_video("123", folder_name="123")
+    # await enqueue_ready_video("", folder_name="123")
 
     # 搜索关键字
-    # res = await search_bili("123", search_type="video", limit=100)
-    # print(res)
+    res = await search_bili("", search_type="video", limit=20)
+    print(res)
 
     # 搜索示例
     # print(await search_up("一拳超人", download_avatar=True))
@@ -521,11 +521,11 @@ async def main():
 
     # 20260522 使用过
     # 下载 UP 主所有图片动态（基本用法）
-    # result = await download_up_all_photos(mid=1889545341)
+    # result = await download_up_all_photos(mid=648215776)
     # print(result)
 
     # 仅阅读最近 50 条动态中的图片动态
-    # result = await download_up_all_photos(mid=1889545341, max_dynamics=50)
+    # result = await download_up_all_photos(mid=, max_dynamics=10)
     # print(result)
 
     # 只获取 2026-04-22 及之后的图片动态（不含更早的动态）
