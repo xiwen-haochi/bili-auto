@@ -14,6 +14,7 @@ if str(_src_dir) not in sys.path:
 from bili_auto.utils import get_wbi_key, wbi_sign
 from bili_auto.redis_client import load_cookie, enqueue_ready_video
 from bili_auto.bilibili_api import fetch_user_fav_folders
+from bili_auto.downloader import download_bv
 
 
 HEADERS = {
@@ -492,6 +493,13 @@ async def get_user_fav_folders(uid: int) -> list[dict]:
     return folders
 
 
+async def download_video(bv: str):
+
+    cookie = await load_cookie()
+    if not cookie:
+        return ""
+    await download_bv(bv, cookie)
+
 # ---------------------------------------------------------
 # 测试入口
 # ---------------------------------------------------------
@@ -499,7 +507,7 @@ async def main():
     from pprint import pprint as print
 
     pass
-
+    # await download_video("BV1Pttd6zEQ5")
     # 获取收藏夹列表
     # folders = await get_user_fav_folders(123)
     # print(folders)
@@ -508,11 +516,11 @@ async def main():
     # await enqueue_ready_video("", folder_name="123")
 
     # 搜索关键字
-    res = await search_bili("", search_type="video", limit=20)
+    res = await search_bili("summer录播", search_type="video", limit=20)
     print(res)
 
     # 搜索示例
-    # print(await search_up("一拳超人", download_avatar=True))
+    # print(await search_up("小桃理子录播", download_avatar=True))
     #
 
     # 获取 UP 信息
@@ -521,7 +529,7 @@ async def main():
 
     # 20260522 使用过
     # 下载 UP 主所有图片动态（基本用法）
-    # result = await download_up_all_photos(mid=648215776)
+    # result = await download_up_all_photos(mid=3706970995427331)
     # print(result)
 
     # 仅阅读最近 50 条动态中的图片动态
