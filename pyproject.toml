@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bili-auto"
-version = "0.5.0"
+version = "0.5.1"
 description = "Bilibili API client and local downloader: QR login, search, UP/dynamics/favorites queries"
 readme = "README.md"
 license = { text = "MIT" }
