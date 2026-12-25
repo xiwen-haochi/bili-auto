@@ -49,6 +49,14 @@ Bilibili API 客户端与本地下载工具，支持扫码登录、UP 主信息�
 pip install bili-auto
 ```
 
+默认使用 HTTP/1.1，功能完整；如需 HTTP/2 多路复用提升并发性能，可安装可选依赖：
+
+```bash
+pip install "bili-auto[http2]"
+```
+
+未安装 `h2` 时会自动回退到 HTTP/1.1，不影响任何功能。
+
 ## 命令行使用
 
 ```bash

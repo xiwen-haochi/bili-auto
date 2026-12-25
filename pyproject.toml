@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bili-auto"
-version = "0.4.0"
+version = "0.4.1"
 description = "Bilibili API client and local downloader: QR login, search, UP/dynamics/favorites queries"
 readme = "README.md"
 license = { text = "MIT" }
@@ -21,10 +21,12 @@ classifiers = [
     "Topic :: Multimedia :: Video",
 ]
 dependencies = [
-    "h2>=4.1",
     "httpx>=0.27",
     "qrcode>=7.4",
 ]
+
+[project.optional-dependencies]
+http2 = ["h2>=4.1"]
 
 [project.scripts]
 bili = "bili_auto.cli:main"
