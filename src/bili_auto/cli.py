@@ -7,20 +7,71 @@ import argparse
 import json
 import sys
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 
 from . import __version__
-from .client import BiliClient, BiliError, env_value, save_cookie
+from .cli_config import (
+    CONFIG_KEYS,
+    config_file_path,
+    config_or_env,
+    env_value,
+    load_config,
+    load_cookie,
+    parse_bool,
+    parse_int,
+    save_cookie,
+    set_config_value,
+    unset_config_value,
+)
+from .client import BiliClient, BiliError
 from .downloader import Downloader
 
 LIVE_STATUS_TEXT = {0: "未开播", 1: "直播中", 2: "轮播中"}
 
 
+def _bool_setting(key: str, env_name: str, default: bool = False) -> bool:
+    return parse_bool(config_or_env(key, env_name, default), default)
+
+
+def _int_setting(key: str, env_name: str, default: int) -> int:
+    return parse_int(config_or_env(key, env_name, default), default)
+
+
+def _str_setting(key: str, env_name: str, default=None):
+    return config_or_env(key, env_name, default)
+
+
 def make_downloader(args, client: BiliClient) -> Downloader:
     # JSON 模式下进度写 stderr，避免污染 stdout 的 JSON 结果
     log = (lambda msg: print(msg, file=sys.stderr)) if args.json else print
-    return Downloader(client, args.out, progress=log)
+    return Downloader(
+        client,
+        args.out,
+        progress=log,
+        ffmpeg_path=args.ffmpeg,
+        quality=args.quality,
+        codec=args.codec,
+        audio_quality=args.audio_quality,
+        audio_only=args.audio_only,
+        parts=args.part,
+        save_metadata=args.save_metadata,
+        save_cover=args.save_cover,
+        show_progress=args.progress,
+        shard_workers=args.shard_workers,
+        failures_file=Path(args.out) / ".failures.json",
+    )
+
+
+def mark_failures(args, downloader: Downloader) -> None:
+    if downloader.failures:
+        args.had_failures = True
+        print(
+            f"有 {len(downloader.failures)} 个任务下载失败，"
+            f"已记录到：{downloader.failures_file}",
+            file=sys.stderr,
+        )
 
 
 def fmt_time(ts) -> str:
@@ -53,6 +104,57 @@ def parse_range(text: str) -> tuple[int, int]:
     return start, end
 
 
+def parse_date_arg(text: str) -> int:
+    text = text.strip()
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return int(datetime.strptime(text, fmt).timestamp())
+        except ValueError:
+            continue
+    raise ValueError(f"日期格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS：{text}")
+
+
+def apply_video_filters(videos: list[dict], args) -> list[dict]:
+    result = list(videos)
+    keyword = (getattr(args, "keyword", "") or "").strip().casefold()
+    if keyword:
+        result = [
+            v for v in result if keyword in str(v.get("title") or "").casefold()
+        ]
+    since = (getattr(args, "since", "") or "").strip()
+    if since:
+        since_ts = parse_date_arg(since)
+        result = [v for v in result if int(v.get("pubtime") or 0) >= since_ts]
+    before = (getattr(args, "before", "") or "").strip()
+    if before:
+        before_ts = parse_date_arg(before)
+        result = [v for v in result if int(v.get("pubtime") or 0) < before_ts]
+    min_seconds = float(getattr(args, "min_duration", 0) or 0) * 60
+    if min_seconds > 0:
+        result = [
+            v for v in result if int(v.get("duration") or 0) >= min_seconds
+        ]
+    max_seconds = float(getattr(args, "max_duration", 0) or 0) * 60
+    if max_seconds > 0:
+        result = [
+            v for v in result if int(v.get("duration") or 0) <= max_seconds
+        ]
+    range_text = (getattr(args, "filter_range", "") or "").strip()
+    if range_text:
+        start, end = parse_range(range_text)
+        result = result[start - 1 : end if end else None]
+    return result
+
+
+def _add_filter_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--range", dest="filter_range", default="", help="筛选后按序号范围选择，如 20 或 20-100")
+    parser.add_argument("--since", default="", help="起始日期 YYYY-MM-DD（含）")
+    parser.add_argument("--before", default="", help="结束日期 YYYY-MM-DD（不含）")
+    parser.add_argument("--min-duration", type=float, default=0, help="最小时长（分钟）")
+    parser.add_argument("--max-duration", type=float, default=0, help="最大时长（分钟）")
+    parser.add_argument("--keyword", default="", help="标题包含关键词")
+
+
 def _add_shared_options(parser: argparse.ArgumentParser) -> None:
     """让公共选项在子命令前后都可使用，且不覆盖已解析的值。"""
     parser.add_argument(
@@ -69,7 +171,62 @@ def _add_shared_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--out",
         default=argparse.SUPPRESS,
-        help="下载保存目录，默认读取环境变量/当前目录 .env 的 BILI_DOWNLOAD_DIR 或 ./downloads",
+        help="下载保存目录，默认读取环境变量/.env/配置的 BILI_DOWNLOAD_DIR 或 ./downloads",
+    )
+    parser.add_argument(
+        "--ffmpeg",
+        default=argparse.SUPPRESS,
+        help="ffmpeg 可执行文件路径，默认读取环境变量/.env/配置的 FFMPEG_PATH 或 ffmpeg",
+    )
+    parser.add_argument(
+        "--quality",
+        default=argparse.SUPPRESS,
+        help="下载清晰度：best、360p、480p、720p、1080p、1080p+、1080p60、4k、hdr、dolby、8k 或 qn 数字",
+    )
+    parser.add_argument(
+        "--codec",
+        default=argparse.SUPPRESS,
+        help="下载编码：auto、avc/h264、hevc/h265、av1",
+    )
+    parser.add_argument(
+        "--audio-quality",
+        default=argparse.SUPPRESS,
+        help="音质：best、low、medium、high、dolby、hires 或数字 id",
+    )
+    parser.add_argument(
+        "--audio-only",
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        help="只下载音频并保存为 m4a",
+    )
+    parser.add_argument(
+        "--part",
+        default=argparse.SUPPRESS,
+        help="分P选择：all、1、1,2,3 或 1-3，默认只下载第 1 P",
+    )
+    parser.add_argument(
+        "--save-metadata",
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        help="下载视频时保存 .info.json 元数据",
+    )
+    parser.add_argument(
+        "--save-cover",
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        help="下载视频时保存封面图",
+    )
+    parser.add_argument(
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS,
+        help="显示下载进度",
+    )
+    parser.add_argument(
+        "--shard-workers",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="大文件分片下载并发数，1 表示关闭分片，默认 4",
     )
 
 
@@ -80,14 +237,69 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--cookie",
-        default=None,
+        default=env_value("BILI_COOKIE") or load_cookie(),
         help="登录 Cookie，默认读取环境变量/当前目录 .env 的 BILI_COOKIE 或本地登录文件",
     )
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     parser.add_argument(
         "--out",
-        default=env_value("BILI_DOWNLOAD_DIR", "./downloads"),
-        help="下载保存目录，默认读取环境变量/当前目录 .env 的 BILI_DOWNLOAD_DIR 或 ./downloads",
+        default=_str_setting("out", "BILI_DOWNLOAD_DIR", "./downloads"),
+        help="下载保存目录，默认读取环境变量/.env/配置的 BILI_DOWNLOAD_DIR 或 ./downloads",
+    )
+    parser.add_argument(
+        "--ffmpeg",
+        default=_str_setting("ffmpeg", "FFMPEG_PATH", "ffmpeg"),
+        help="ffmpeg 可执行文件路径，默认读取环境变量/.env/配置的 FFMPEG_PATH 或 ffmpeg",
+    )
+    parser.add_argument(
+        "--quality",
+        default=_str_setting("quality", "BILI_QUALITY", None),
+        help="下载清晰度：best、360p、480p、720p、1080p、1080p+、1080p60、4k、hdr、dolby、8k 或 qn 数字",
+    )
+    parser.add_argument(
+        "--codec",
+        default=_str_setting("codec", "BILI_CODEC", None),
+        help="下载编码：auto、avc/h264、hevc/h265、av1",
+    )
+    parser.add_argument(
+        "--audio-quality",
+        default=_str_setting("audio_quality", "BILI_AUDIO_QUALITY", None),
+        help="音质：best、low、medium、high、dolby、hires 或数字 id",
+    )
+    parser.add_argument(
+        "--audio-only",
+        action=argparse.BooleanOptionalAction,
+        default=_bool_setting("audio_only", "BILI_AUDIO_ONLY", False),
+        help="只下载音频并保存为 m4a",
+    )
+    parser.add_argument(
+        "--part",
+        default=_str_setting("parts", "BILI_PARTS", None),
+        help="分P选择：all、1、1,2,3 或 1-3，默认只下载第 1 P",
+    )
+    parser.add_argument(
+        "--save-metadata",
+        action=argparse.BooleanOptionalAction,
+        default=_bool_setting("save_metadata", "BILI_SAVE_METADATA", False),
+        help="下载视频时保存 .info.json 元数据",
+    )
+    parser.add_argument(
+        "--save-cover",
+        action=argparse.BooleanOptionalAction,
+        default=_bool_setting("save_cover", "BILI_SAVE_COVER", False),
+        help="下载视频时保存封面图",
+    )
+    parser.add_argument(
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=_bool_setting("progress", "BILI_PROGRESS", True),
+        help="显示下载进度",
+    )
+    parser.add_argument(
+        "--shard-workers",
+        type=int,
+        default=_int_setting("shard_workers", "BILI_SHARD_WORKERS", 4),
+        help="大文件分片下载并发数，1 表示关闭分片，默认 4",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -149,21 +361,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("bvid")
 
     p = add_sub("download", help="下载指定 BV 视频到本地")
-    p.add_argument("target", nargs="+", help="BV 号、视频链接或 b23 短链")
+    p.add_argument("target", nargs="*", help="BV 号、视频链接或 b23 短链")
+    p.add_argument("--retry-failed", action="store_true", help="重试上次记录的失败下载任务")
+
+    p = add_sub("folders", help="列出自己创建的收藏夹")
 
     p = add_sub("fav", help="查询自己收藏夹内的视频")
     p.add_argument("name", help="收藏夹名称")
     p.add_argument("--delete", action="store_true", help="查询后从收藏夹中删除查出的视频")
     p.add_argument("--download", action="store_true", help="下载视频到本地（先下载再删除）")
+    _add_filter_options(p)
 
     p = add_sub("collection", help="按 id 查询合集或收藏夹内的视频")
     p.add_argument("id", help="合集 / 收藏夹 id，可带 collect 前缀")
     p.add_argument("--download", action="store_true", help="下载查到的视频到本地")
+    _add_filter_options(p)
 
     add_sub("collected", help="查询自己收藏的收藏夹与合集")
 
     p = add_sub("author", help="查询指定 UP 创建的收藏夹与合集")
     p.add_argument("mid", type=int)
+
+    p = add_sub("config", help="查看或修改本地持久化配置")
+    p.add_argument("action", choices=("show", "get", "set", "unset", "path"))
+    p.add_argument("key", nargs="?", help=f"配置项：{', '.join(CONFIG_KEYS)}")
+    p.add_argument("value", nargs="?", help="配置值")
     return parser
 
 
@@ -216,6 +438,7 @@ def cmd_up(args) -> dict:
         if args.download:
             with make_downloader(args, client) as downloader:
                 downloader.download_videos(videos, subject=info["name"] or str(args.mid))
+                mark_failures(args, downloader)
     return {"up": info, "videos": videos}
 
 
@@ -225,6 +448,7 @@ def cmd_search(args) -> list[dict]:
         if args.download:
             with make_downloader(args, client) as downloader:
                 downloader.download_videos(videos)
+                mark_failures(args, downloader)
     return videos
 
 
@@ -258,6 +482,7 @@ def cmd_dynamics(args) -> list[dict]:
                     downloader.download_dynamic(
                         item, subject=item.get("author") or str(item["up_mid"])
                     )
+                mark_failures(args, downloader)
     return items
 
 
@@ -266,26 +491,93 @@ def cmd_bv(args) -> dict:
         return client.video(args.bvid.strip())
 
 
+def _download_result(bvid: str, paths) -> dict:
+    item = {"bvid": bvid}
+    if len(paths) == 1:
+        item["path"] = str(paths[0])
+    else:
+        item["paths"] = [str(path) for path in paths]
+    return item
+
+
 def cmd_download(args) -> list[dict]:
+    if not args.target and not args.retry_failed:
+        raise ValueError("请提供 BV 号/链接，或使用 --retry-failed")
     results: list[dict] = []
     with BiliClient(args.cookie) as client, make_downloader(args, client) as downloader:
+        if args.retry_failed:
+            for record in downloader.load_failures():
+                if record.get("type") == "image":
+                    item = record.get("item") or {}
+                    try:
+                        paths = downloader.download_images(
+                            item, subject=record.get("subject", "")
+                        )
+                    except Exception as exc:
+                        downloader.record_failure(
+                            title=record.get("title", ""),
+                            subject=record.get("subject", ""),
+                            error=str(exc),
+                            item=item,
+                        )
+                        print(
+                            f"重试失败：{record.get('dynamic_id', '')} {exc}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    downloader.clear_failure(
+                        dynamic_id=str(record.get("dynamic_id") or "")
+                    )
+                    results.append(
+                        {
+                            "type": "image",
+                            "dynamic_id": record.get("dynamic_id", ""),
+                            "paths": [str(path) for path in paths],
+                        }
+                    )
+                else:
+                    bvid = str(record.get("bvid") or "")
+                    try:
+                        paths = downloader.download_parts(
+                            bvid,
+                            title=record.get("title", ""),
+                            subject=record.get("subject", ""),
+                            parts=record.get("parts"),
+                        )
+                    except Exception as exc:
+                        print(f"重试失败：{bvid} {exc}", file=sys.stderr)
+                        continue
+                    results.append(_download_result(bvid, paths))
         for target in args.target:
-            bvid = downloader.resolve_bvid(target)
-            path = downloader.download_bvid(bvid)
-            results.append({"bvid": bvid, "path": str(path)})
+            try:
+                bvid = downloader.resolve_bvid(target)
+                paths = downloader.download_parts(bvid)
+                results.append(_download_result(bvid, paths))
+            except (BiliError, ValueError) as exc:
+                print(f"下载失败：{target} {exc}", file=sys.stderr)
+                args.had_failures = True
+        mark_failures(args, downloader)
     return results
+
+
+def cmd_folders(args) -> list[dict]:
+    with BiliClient(args.cookie) as client:
+        return client.fav_folders()
 
 
 def cmd_fav(args) -> dict:
     with BiliClient(args.cookie) as client:
         result = client.folder_videos(args.name)
+        videos = apply_video_filters(result["videos"], args)
+        result["videos"] = videos
         if args.download:
             with make_downloader(args, client) as downloader:
                 downloader.download_videos(
-                    result["videos"], subject=result["title"] or args.name
+                    videos, subject=result["title"] or args.name
                 )
+                mark_failures(args, downloader)
         if args.delete:
-            rids = [v["aid"] for v in result["videos"] if v["aid"]]
+            rids = [v["aid"] for v in videos if v["aid"]]
             if rids:
                 client.delete_folder_items(result["id"], rids)
             result["deleted"] = len(rids)
@@ -299,11 +591,14 @@ def cmd_collection(args) -> dict:
         raise ValueError(f"无效的收藏夹/合集 id：{args.id}")
     with BiliClient(args.cookie) as client:
         result = client.collection_videos(int(target))
+        videos = apply_video_filters(result["videos"], args)
+        result["videos"] = videos
         if args.download:
             with make_downloader(args, client) as downloader:
                 downloader.download_videos(
-                    result["videos"], subject=result["title"] or str(result["id"])
+                    videos, subject=result["title"] or str(result["id"])
                 )
+                mark_failures(args, downloader)
     return result
 
 
@@ -315,6 +610,31 @@ def cmd_collected(args) -> dict:
 def cmd_author(args) -> dict:
     with BiliClient(args.cookie) as client:
         return client.up_collections(args.mid)
+
+
+def cmd_config(args) -> dict:
+    path = str(config_file_path())
+    if args.action == "show":
+        return {"path": path, "config": load_config()}
+    if args.action == "path":
+        return {"path": path}
+    if not args.key:
+        raise ValueError(f"config {args.action} 需要指定配置项")
+    if args.action == "get":
+        if args.key not in CONFIG_KEYS:
+            raise ValueError(
+                f"未知配置项：{args.key}；可选：{', '.join(CONFIG_KEYS)}"
+            )
+        return {"key": args.key, "value": load_config().get(args.key), "path": path}
+    if args.action == "set":
+        if args.value is None:
+            raise ValueError("config set 需要同时指定 key 和 value")
+        _, value = set_config_value(args.key, args.value)
+        return {"key": args.key, "value": value, "path": path}
+    if args.action == "unset":
+        unset_config_value(args.key)
+        return {"key": args.key, "unset": True, "path": path}
+    raise ValueError(f"未知操作：{args.action}")
 
 
 # -----------------------------
@@ -390,6 +710,8 @@ def render_search_videos(videos: list[dict], args) -> None:
         )
         if video.get("desc"):
             print(f"   简介：{video['desc'][:80]}")
+        if video.get("path"):
+            print(f"   已保存：{video['path']}")
 
 
 def render_search_up(users: list[dict], args) -> None:
@@ -427,6 +749,8 @@ def render_dynamics(items: list[dict], args) -> None:
                 )
                 for url in item["pics"]:
                     print(f"   {url}")
+            if item.get("error"):
+                print(f"   下载失败：{item['error']}")
         if group_index < len(groups) - 1:
             print()
 
@@ -440,11 +764,30 @@ def render_bv(data: dict, args) -> None:
     print(f"发布时间   : {fmt_time(data['pubtime'])}")
     print(f"封面       : {data['cover']}")
     print(f"简介       : {data['desc']}")
+    pages = data.get("pages") or []
+    if len(pages) > 1:
+        print(f"分P数      : {len(pages)}")
+        for page in pages:
+            print(
+                f"   P{page['page']:02d}  {page['title'] or '未命名'}"
+                f"（{fmt_duration(page['duration'])}）"
+            )
 
 
 def render_download(results: list[dict], args) -> None:
     for item in results:
-        print(f"{item['bvid']} -> {item['path']}")
+        if item.get("paths"):
+            label = item.get("bvid") or item.get("dynamic_id") or ""
+            for path in item["paths"]:
+                print(f"{label} -> {path}")
+        else:
+            print(f"{item.get('bvid', '')} -> {item.get('path', '')}")
+
+
+def render_folders(folders: list[dict], args) -> None:
+    print(f"共 {len(folders)} 个收藏夹：")
+    for idx, item in enumerate(folders, 1):
+        print(f"{idx}. id={item['id']}  标题={item['title']}  视频数={item['count']}")
 
 
 def render_videos(result: dict, args) -> None:
@@ -467,6 +810,13 @@ def render_videos(result: dict, args) -> None:
         if video.get("author"):
             line += f"  UP={video['author']}"
         print(line)
+        if video.get("path"):
+            print(f"   已保存：{video['path']}")
+        elif video.get("paths"):
+            for path in video["paths"]:
+                print(f"   已保存：{path}")
+        if video.get("error"):
+            print(f"   下载失败：{video['error']}")
     if result.get("deleted") is not None:
         print(f"已从收藏夹删除 {result['deleted']} 个视频")
 
@@ -506,6 +856,22 @@ def render_author(data: dict, args) -> None:
         print(line)
 
 
+def render_config(data: dict, args) -> None:
+    if "config" in data:
+        print(f"配置文件：{data['path']}")
+        config = data["config"]
+        if not config:
+            print("（空）")
+        for key, value in config.items():
+            print(f"{key} = {value}")
+    elif data.get("unset"):
+        print(f"已删除配置项：{data['key']}（{data['path']}）")
+    elif "value" in data:
+        print(f"{data['key']} = {data['value']}")
+    else:
+        print(data["path"])
+
+
 _COMMANDS = {
     "login": (cmd_login, render_login),
     "account": (cmd_account, render_account),
@@ -515,10 +881,12 @@ _COMMANDS = {
     "dynamics": (cmd_dynamics, render_dynamics),
     "bv": (cmd_bv, render_bv),
     "download": (cmd_download, render_download),
+    "folders": (cmd_folders, render_folders),
     "fav": (cmd_fav, render_videos),
     "collection": (cmd_collection, render_videos),
     "collected": (cmd_collected, render_collected),
     "author": (cmd_author, render_author),
+    "config": (cmd_config, render_config),
 }
 
 
@@ -534,7 +902,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         renderer(data, args)
-    return 0
+    return 1 if getattr(args, "had_failures", False) else 0
 
 
 if __name__ == "__main__":

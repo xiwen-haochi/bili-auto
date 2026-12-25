@@ -6,7 +6,6 @@ from __future__ import annotations
 import copy
 import html
 import math
-import os
 import random
 import re
 import threading
@@ -15,10 +14,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import md5
-from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import httpx
+
+if TYPE_CHECKING:
+    from .config import BiliConfig
 
 API = "https://api.bilibili.com"
 LIVE_API = "https://api.live.bilibili.com"
@@ -116,83 +118,6 @@ def _cookies_to_string(cookies: httpx.Cookies) -> str:
     return "; ".join(f"{key}={value}" for key, value in cookie_map.items())
 
 
-# -----------------------------
-# 本地 Cookie 文件与环境配置
-# -----------------------------
-def _read_dotenv() -> dict[str, str]:
-    """读取当前工作目录 .env 文件中的键值对，忽略空行和注释。"""
-    try:
-        lines = (Path.cwd() / ".env").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return {}
-    values: dict[str, str] = {}
-    for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key.startswith("export "):
-            key = key[len("export ") :].strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        if key:
-            values[key] = value
-    return values
-
-
-def env_value(name: str, default: str = "") -> str:
-    """读取配置：进程环境变量优先，其次当前工作目录 .env，最后返回默认值。"""
-    value = os.environ.get(name)
-    if value:
-        return value
-    return _read_dotenv().get(name, default)
-
-
-def cookie_file_path() -> Path:
-    """本地 Cookie 保存路径，可用 BILI_COOKIE_FILE 覆盖，默认在用户主目录下。"""
-    custom = env_value("BILI_COOKIE_FILE")
-    if custom:
-        path = Path(custom).expanduser()
-        # 相对路径按当前执行目录解析成绝对路径
-        return path if path.is_absolute() else Path.cwd() / path
-    return Path.home() / ".config" / "bili-auto" / "cookie.txt"
-
-
-def load_cookie() -> str:
-    """读取本地保存的 Cookie，不存在或为空时返回空字符串。"""
-    try:
-        return cookie_file_path().read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def save_cookie(cookie: str) -> Path:
-    """原子写入 Cookie 文件，创建时即限制为仅当前用户可读写。"""
-    path = cookie_file_path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(cookie.strip())
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return path
-
-
 def _parse_cookies(cookie: str) -> dict[str, str]:
     cookies: dict[str, str] = {}
     for part in cookie.split(";"):
@@ -218,15 +143,13 @@ class BiliClient:
 
     def __init__(
         self,
-        cookie: str | None = None,
+        cookie: str = "",
         *,
         max_retries: int = 3,
         cache_ttl: float = 60.0,
         max_workers: int = 4,
     ) -> None:
-        # 不传 cookie 时自动读取环境变量 / .env 的 BILI_COOKIE 或本地登录文件
-        if cookie is None:
-            cookie = env_value("BILI_COOKIE") or load_cookie()
+        # 包调用方式不读取任何本地文件或环境变量，Cookie 必须由调用方显式传入
         self.cookie = (cookie or "").strip()
         self.max_retries = max(0, max_retries)
         self.cache_ttl = cache_ttl
@@ -248,6 +171,16 @@ class BiliClient:
         self._last_search_ts = 0.0
         self._cache: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
         self._cache_lock = threading.Lock()
+
+    @classmethod
+    def from_config(cls, config: "BiliConfig") -> "BiliClient":
+        """从 BiliConfig 创建客户端。"""
+        return cls(
+            config.cookie,
+            max_retries=config.max_retries,
+            cache_ttl=config.cache_ttl,
+            max_workers=config.max_workers,
+        )
 
     def __enter__(self) -> "BiliClient":
         return self
@@ -953,16 +886,27 @@ class BiliClient:
             "pubtime": _to_int(data.get("pubdate") or data.get("ctime")),
             "desc": data.get("desc", ""),
             "cover": data.get("pic", ""),
+            "pages": [
+                {
+                    "page": _to_int(page.get("page") or index + 1),
+                    "cid": _to_int(page.get("cid")),
+                    "title": page.get("part") or "",
+                    "duration": _to_int(page.get("duration")),
+                }
+                for index, page in enumerate(pages)
+            ],
         }
         self._cache_set(cache_key, result)
         return result
 
-    def playurl(self, bvid: str, cid: int, fnval: int = 16) -> dict:
+    def playurl(
+        self, bvid: str, cid: int, fnval: int = 16, *, qn: int = 127
+    ) -> dict:
         """获取播放地址，遇到 87008 风控时退避重试，返回 data 部分。"""
         for attempt in range(1, 4):
             resp = self._get(
                 PLAYURL_URL,
-                {"bvid": bvid, "cid": cid, "qn": 127, "fourk": 1, "fnval": fnval},
+                {"bvid": bvid, "cid": cid, "qn": qn, "fourk": 1, "fnval": fnval},
                 check=False,
                 action="获取播放地址",
             )
@@ -1031,6 +975,22 @@ class BiliClient:
             "owner_mid": owner_mid,
             "videos": videos,
         }
+
+    def fav_folders(self) -> list[dict]:
+        """列出当前账号创建的收藏夹。"""
+        acc = self.account()
+        data = (
+            self._get(
+                CREATED_FOLDERS_URL,
+                {"up_mid": acc["mid"]},
+                action="获取收藏夹列表",
+            ).get("data")
+            or {}
+        )
+        return [
+            self._normalize_collect(item, "created_folder", acc["mid"])
+            for item in data.get("list") or []
+        ]
 
     def folder_videos(self, name: str) -> dict:
         """按名称拉取当前账号指定收藏夹内的全部视频。"""
