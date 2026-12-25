@@ -14,6 +14,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import md5
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
@@ -1324,3 +1325,112 @@ class BiliClient:
             "folders": folders,
             "seasons": seasons,
         }
+
+    # -----------------------------
+    # 下载（内部封装 Downloader，直接使用 Downloader 类的方式仍然保留）
+    # -----------------------------
+    def downloader(
+        self,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> "Downloader":
+        """创建绑定当前客户端的 Downloader；关闭下载器不会关闭当前客户端。"""
+        from .downloader import Downloader
+
+        return Downloader(self, out_dir, progress=progress, **options)
+
+    def download(
+        self,
+        target: str,
+        *,
+        title: str = "",
+        subject: str = "",
+        parts=None,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> Path | list[Path]:
+        """按 BV 号、视频链接或 b23 短链下载视频。"""
+        with self.downloader(out_dir, progress, **options) as dl:
+            return dl.download_bvid(
+                dl.resolve_bvid(target),
+                title=title,
+                subject=subject,
+                parts=parts,
+            )
+
+    def download_bvid(
+        self,
+        bvid: str,
+        *,
+        title: str = "",
+        subject: str = "",
+        parts=None,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> Path | list[Path]:
+        """按 BV 号下载视频；默认只下载第一 P，返回 Path；多 P 返回 Path 列表。"""
+        with self.downloader(out_dir, progress, **options) as dl:
+            return dl.download_bvid(
+                bvid, title=title, subject=subject, parts=parts
+            )
+
+    def download_parts(
+        self,
+        bvid: str,
+        *,
+        title: str = "",
+        subject: str = "",
+        parts=None,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> list[Path]:
+        """按 BV 号下载指定分 P，返回 Path 列表。"""
+        with self.downloader(out_dir, progress, **options) as dl:
+            return dl.download_parts(
+                bvid, title=title, subject=subject, parts=parts
+            )
+
+    def download_videos(
+        self,
+        videos: list[dict],
+        *,
+        subject: str = "",
+        parts=None,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> list[Path]:
+        """批量下载视频列表（条目需含 bvid/title），结果路径写回条目。"""
+        with self.downloader(out_dir, progress, **options) as dl:
+            return dl.download_videos(videos, subject=subject, parts=parts)
+
+    def download_dynamic(
+        self,
+        item: dict,
+        *,
+        subject: str = "",
+        parts=None,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> list[Path]:
+        """下载一条动态：视频下载到本地，图文下载全部图片。"""
+        with self.downloader(out_dir, progress, **options) as dl:
+            return dl.download_dynamic(item, subject=subject, parts=parts)
+
+    def download_images(
+        self,
+        item: dict,
+        *,
+        subject: str = "",
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        **options,
+    ) -> list[Path]:
+        """下载图文动态中的全部图片到本地。"""
+        with self.downloader(out_dir, progress, **options) as dl:
+            return dl.download_images(item, subject=subject)

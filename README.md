@@ -407,6 +407,40 @@ print(cookie)  # 仅返回 Cookie 字符串，由调用方自行保存或传入 
 
 ### 下载
 
+可以直接在 `BiliClient` 上调用下载方法（内部自动创建并关闭 `Downloader`，无需额外导入下载类）：
+
+```python
+from bili_auto import BiliClient
+
+with BiliClient("SESSDATA=...; bili_jct=...") as client:
+    # 按 BV、视频链接或 b23 短链下载
+    path = client.download_bvid("BV1234567890", out_dir="./downloads")
+    path = client.download("https://www.bilibili.com/video/BV1234567890")
+
+    # 多 P、清晰度、仅音频、元数据/封面等参数与 Downloader 构造参数一致
+    paths = client.download_parts("BV1234567890", parts="all", quality="1080p")
+    client.download_bvid("BV1234567890", audio_only=True, out_dir="./downloads")
+
+    # 批量下载视频列表
+    videos = client.search_videos("美景", limit=2)
+    client.download_videos(videos, subject="美景", out_dir="./downloads")
+
+    # 下载动态 / 图文图片
+    dynamics = client.up_dynamics(123456)
+    client.download_dynamic(dynamics[0], out_dir="./downloads")
+    client.download_images(
+        {"dynamic_id": "1234567890123456789", "title": "图片动态", "pics": ["https://i0.hdslb.com/bfs/new_dyn/xxx.png"]},
+        subject="测试作者",
+    )
+
+    # 需要失败记录、重试等更底层能力时，可直接获取下载器
+    with client.downloader("./downloads", quality="1080p") as dl:
+        dl.download_bvid("BV1234567890")
+        records = dl.load_failures()
+```
+
+直接使用 `Downloader` 类的方式：
+
 ```python
 from bili_auto import BiliClient, Downloader
 
