@@ -44,9 +44,11 @@ from .client import (
     BiliClient,
     BiliError,
     _MIXIN_TAB,
+    _map_video_info,
     _parse_cookies,
     _to_int,
     _cookies_to_string,
+    _unavailable_video_result,
 )
 
 
@@ -639,39 +641,37 @@ class AsyncBiliClient:
     # -----------------------------
     # 视频与收藏
     # -----------------------------
-    async def video(self, bvid: str) -> dict:
-        cache_key = ("video", bvid)
+    async def bv_info(self, bvid: str) -> dict:
+        """查询 BV 号视频信息与状态（正常/不存在/不可见/审核中等）。"""
+        bvid = (bvid or "").strip()
+        cache_key = ("bv_info", bvid)
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
-        data = (
-            await self._get(VIEW_URL, {"bvid": bvid}, action="获取视频信息")
-        ).get("data") or {}
-        owner = data.get("owner") or {}
-        pages = data.get("pages") or []
-        result = {
-            "bvid": data.get("bvid") or bvid,
-            "aid": _to_int(data.get("aid")),
-            "cid": _to_int((pages[0] if pages else {}).get("cid")),
-            "title": data.get("title", ""),
-            "author": owner.get("name", ""),
-            "author_mid": _to_int(owner.get("mid")),
-            "duration": _to_int(data.get("duration")),
-            "pubtime": _to_int(data.get("pubdate") or data.get("ctime")),
-            "desc": data.get("desc", ""),
-            "cover": data.get("pic", ""),
-            "pages": [
-                {
-                    "page": _to_int(page.get("page") or index + 1),
-                    "cid": _to_int(page.get("cid")),
-                    "title": page.get("part") or "",
-                    "duration": _to_int(page.get("duration")),
-                }
-                for index, page in enumerate(pages)
-            ],
-        }
+        resp = await self._get(
+            VIEW_URL, {"bvid": bvid}, check=False, action="获取视频信息"
+        )
+        code = _to_int(resp.get("code"))
+        if code != 0:
+            result = _unavailable_video_result(
+                bvid,
+                code,
+                str(resp.get("message") or resp.get("msg") or ""),
+            )
+        else:
+            data = resp.get("data") or {}
+            result = _map_video_info(data, bvid)
         self._cache_set(cache_key, result)
         return result
+
+    async def video(self, bvid: str) -> dict:
+        """按 BV 号查询视频信息；视频不可用时抛出 BiliError。"""
+        info = await self.bv_info(bvid)
+        if not info.get("available", True):
+            raise BiliError(
+                f"获取视频信息失败：{info.get('status_message') or info.get('message') or info.get('status')}"
+            )
+        return info
 
     async def playurl(
         self, bvid: str, cid: int, fnval: int = 16, *, qn: int = 127
@@ -759,7 +759,7 @@ class AsyncBiliClient:
             "videos": videos,
         }
 
-    async def folder_videos(self, name: str) -> dict:
+    async def _find_created_folder(self, name: str) -> tuple[dict, dict]:
         acc = await self.account()
         data = (
             await self._get(
@@ -771,6 +771,21 @@ class AsyncBiliClient:
         )
         if target is None:
             raise BiliError(f"未找到名称为《{name}》的收藏夹")
+        return acc, target
+
+    async def fav_info(self, name: str) -> dict:
+        """查询指定收藏夹的基本信息（不拉取全部视频）。"""
+        acc, target = await self._find_created_folder(name)
+        info = BiliClient._normalize_collect(target, "created_folder", acc["mid"])
+        info["source"] = "folder"
+        if not info.get("owner"):
+            info["owner"] = acc["uname"]
+        if not info.get("owner_mid"):
+            info["owner_mid"] = acc["mid"]
+        return info
+
+    async def folder_videos(self, name: str) -> dict:
+        acc, target = await self._find_created_folder(name)
         result = await self._folder_by_id(int(target["id"]))
         if not result["owner"]:
             result["owner"] = acc["uname"]

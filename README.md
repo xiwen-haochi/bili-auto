@@ -17,7 +17,9 @@ Bilibili API 客户端与本地下载工具，支持扫码登录、UP 主信息�
 
 - 扫码登录（命令行模式提供 Cookie 本地持久化）
 - 账号信息检查
-- UP 主信息、直播状态、空间投稿搜索
+- UP 主信息（`up_info` / `up-info`）、直播状态、空间投稿搜索
+- BV 号信息与状态查询（`bv_info` / `bv-info`，包含正常/不存在/不可见/审核中及统计数据）
+- 收藏夹基本信息查询（`fav_info` / `fav-info`）与收藏夹视频列表
 - 全站关键词视频搜索、UP 主搜索（支持排序、分页聚合）
 - UP 主视频与图文动态获取
 - BV 号视频信息查询
@@ -120,8 +122,10 @@ bili search-up 美景 --limit 5
 ### UP 主信息与投稿
 
 ```bash
-# UP 主信息
+# UP 主信息（up / up-info / up_info）
 bili up 123456
+bili up-info 123456
+bili up_info 123456
 
 # 搜索该 UP 主空间内包含关键词的投稿
 bili up 123456 美景
@@ -152,8 +156,10 @@ bili dynamics 123456 --type video --limit 2 --download
 ### 视频信息与下载
 
 ```bash
-# 查询视频信息（多 P 视频会列出分P列表）
+# 查询视频信息与状态（bv / bv-info / bv_info）
 bili bv BV1234567890
+bili bv-info BV1234567890
+bili bv_info BV1234567890
 
 # 下载指定 BV、视频链接或 b23.tv 短链，可一次传多个
 bili download BV1234567890
@@ -190,6 +196,10 @@ bili download --retry-failed
 ```bash
 # 列出自己创建的收藏夹
 bili folders
+
+# 查看指定收藏夹基本信息（fav-info / fav_info）
+bili fav-info 默认收藏夹
+bili fav_info 默认收藏夹
 
 # 查询自己收藏夹内的视频
 bili fav 默认收藏夹
@@ -316,6 +326,11 @@ with BiliClient("SESSDATA=...; bili_jct=...") as client:
     videos = client.search_up_videos(123456, "美景", start=1, end=20)
     all_videos = client.search_up_videos(123456)
 
+    # 视频信息与状态（不可用时 video() 抛错，bv_info() 返回状态）
+    video_info = client.bv_info("BV1234567890")
+    status = video_info.get("status")  # normal / not_found / invisible / reviewing / up_only
+    video = client.video("BV1234567890")
+
     # 搜索
     users = client.search_ups("美景", limit=5)
     result = client.search_videos("美景", order="pubdate", limit=10)
@@ -323,11 +338,9 @@ with BiliClient("SESSDATA=...; bili_jct=...") as client:
     # 动态（返回新到旧）
     dynamics = client.up_dynamics(123456, all_pages=False)
 
-    # 视频信息
-    video = client.video("BV1234567890")
-
-    # 收藏夹与合集
+    # 收藏夹基本信息与合集
     folders = client.fav_folders()
+    folder_meta = client.fav_info("默认收藏夹")
     folder = client.folder_videos("默认收藏夹")
     collection = client.collection_videos(100000)
     collected = client.collected_folders()

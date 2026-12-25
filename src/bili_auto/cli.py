@@ -357,14 +357,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=0, help="每个 UP 最多返回的条数，0 不限制")
     p.add_argument("--download", action="store_true", help="下载筛选后的视频与图文到本地")
 
-    p = add_sub("bv", help="按 BV 号查询视频信息")
+    p = add_sub("bv", help="按 BV 号查询视频信息与状态")
     p.add_argument("bvid")
+
+    p = add_sub("bv-info", aliases=["bv_info"], help="查询 BV 号视频信息与状态")
+    p.add_argument("bvid")
+
+    p = add_sub("up-info", aliases=["up_info"], help="查询 UP 主信息")
+    p.add_argument("mid", type=int)
 
     p = add_sub("download", help="下载指定 BV 视频到本地")
     p.add_argument("target", nargs="*", help="BV 号、视频链接或 b23 短链")
     p.add_argument("--retry-failed", action="store_true", help="重试上次记录的失败下载任务")
 
     p = add_sub("folders", help="列出自己创建的收藏夹")
+
+    p = add_sub("fav-info", aliases=["fav_info"], help="查询指定收藏夹的基本信息")
+    p.add_argument("name", help="收藏夹名称")
 
     p = add_sub("fav", help="查询自己收藏夹内的视频")
     p.add_argument("name", help="收藏夹名称")
@@ -488,7 +497,17 @@ def cmd_dynamics(args) -> list[dict]:
 
 def cmd_bv(args) -> dict:
     with BiliClient(args.cookie) as client:
-        return client.video(args.bvid.strip())
+        return client.bv_info(args.bvid.strip())
+
+
+def cmd_up_info(args) -> dict:
+    with BiliClient(args.cookie) as client:
+        return client.up_info(args.mid)
+
+
+def cmd_fav_info(args) -> dict:
+    with BiliClient(args.cookie) as client:
+        return client.fav_info(args.name)
 
 
 def _download_result(bvid: str, paths) -> dict:
@@ -649,8 +668,7 @@ def render_account(data: dict, args) -> None:
     print(f"登录账号：{data['uname']}（UID {data['mid']}）")
 
 
-def render_up(data: dict, args) -> None:
-    info = data["up"]
+def _print_up_info(info: dict) -> None:
     print(f"UID        : {info['mid']}")
     print(f"昵称       : {info['name']}")
     print(f"性别       : {info['sex']}")
@@ -670,6 +688,15 @@ def render_up(data: dict, args) -> None:
         print(f"直播间地址 : {live['url']}")
     else:
         print("直播间号   : 无（未开通直播间）")
+
+
+def render_up_info(info: dict, args) -> None:
+    _print_up_info(info)
+
+
+def render_up(data: dict, args) -> None:
+    info = data["up"]
+    _print_up_info(info)
 
     if not (args.all or args.keyword):
         return
@@ -756,12 +783,26 @@ def render_dynamics(items: list[dict], args) -> None:
 
 
 def render_bv(data: dict, args) -> None:
-    print(f"BV         : {data['bvid']}")
+    print(f"BV         : {data.get('bvid', '')}")
+    if data.get("available") is False:
+        print(f"状态       : {data.get('status', 'unavailable')}")
+        print(f"状态码     : {data.get('status_code', '')}")
+        print(f"说明       : {data.get('status_message') or data.get('message', '')}")
+        return
+    print(f"状态       : {data.get('status_message', '正常')}")
     print(f"AID        : {data['aid']}")
     print(f"标题       : {data['title']}")
     print(f"UP         : {data['author']}（mid={data['author_mid']}）")
+    print(f"分区       : {data.get('tname', '')}（tid={data.get('tid', 0)}）")
     print(f"时长       : {fmt_duration(data['duration'])}")
     print(f"发布时间   : {fmt_time(data['pubtime'])}")
+    stat = data.get("stat") or {}
+    print(
+        f"数据       : 播放={stat.get('view', 0)} 弹幕={stat.get('danmaku', 0)} "
+        f"点赞={stat.get('like', 0)} 投币={stat.get('coin', 0)} "
+        f"收藏={stat.get('favorite', 0)} 分享={stat.get('share', 0)} "
+        f"评论={stat.get('reply', 0)}"
+    )
     print(f"封面       : {data['cover']}")
     print(f"简介       : {data['desc']}")
     pages = data.get("pages") or []
@@ -772,6 +813,17 @@ def render_bv(data: dict, args) -> None:
                 f"   P{page['page']:02d}  {page['title'] or '未命名'}"
                 f"（{fmt_duration(page['duration'])}）"
             )
+
+
+def render_fav_info(data: dict, args) -> None:
+    print(f"收藏夹     : {data.get('title', '')}")
+    print(f"ID         : {data.get('id', '')}")
+    print(f"创建者     : {data.get('owner', '')}（mid={data.get('owner_mid', 0)}）")
+    print(f"视频数     : {data.get('count', 0)}")
+    if data.get("created_at"):
+        print(f"创建时间   : {fmt_time(data['created_at'])}")
+    if data.get("cover"):
+        print(f"封面       : {data['cover']}")
 
 
 def render_download(results: list[dict], args) -> None:
@@ -876,12 +928,18 @@ _COMMANDS = {
     "login": (cmd_login, render_login),
     "account": (cmd_account, render_account),
     "up": (cmd_up, render_up),
+    "up-info": (cmd_up_info, render_up_info),
+    "up_info": (cmd_up_info, render_up_info),
     "search": (cmd_search, render_search_videos),
     "search-up": (cmd_search_up, render_search_up),
     "dynamics": (cmd_dynamics, render_dynamics),
     "bv": (cmd_bv, render_bv),
+    "bv-info": (cmd_bv, render_bv),
+    "bv_info": (cmd_bv, render_bv),
     "download": (cmd_download, render_download),
     "folders": (cmd_folders, render_folders),
+    "fav-info": (cmd_fav_info, render_fav_info),
+    "fav_info": (cmd_fav_info, render_fav_info),
     "fav": (cmd_fav, render_videos),
     "collection": (cmd_collection, render_videos),
     "collected": (cmd_collected, render_collected),

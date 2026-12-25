@@ -38,6 +38,14 @@ DEFAULT_HEADERS = {
 }
 RETRYABLE_HTTP = frozenset({408, 412, 425, 429, 500, 502, 503, 504})
 RETRYABLE_CODES = frozenset({-352, -412, -509, -504, -799})
+VIDEO_STATUS_MAP = {
+    0: ("normal", "正常"),
+    -404: ("not_found", "视频不存在或已失效"),
+    -403: ("forbidden", "无权限访问"),
+    62002: ("invisible", "稿件不可见"),
+    62004: ("reviewing", "稿件审核中"),
+    62012: ("up_only", "仅 UP 主自己可见"),
+}
 
 
 def create_http_client(
@@ -107,6 +115,69 @@ def _parse_duration_text(text: str) -> int:
         return seconds
     except ValueError:
         return 0
+
+
+def _map_video_info(data: dict, bvid: str) -> dict:
+    owner = data.get("owner") or {}
+    pages = data.get("pages") or []
+    stat = data.get("stat") or {}
+    return {
+        "bvid": data.get("bvid") or bvid,
+        "aid": _to_int(data.get("aid")),
+        "cid": _to_int((pages[0] if pages else {}).get("cid")),
+        "title": data.get("title", ""),
+        "author": owner.get("name", ""),
+        "author_mid": _to_int(owner.get("mid")),
+        "duration": _to_int(data.get("duration")),
+        "pubtime": _to_int(data.get("pubdate") or data.get("ctime")),
+        "desc": data.get("desc", ""),
+        "cover": data.get("pic", ""),
+        "tid": _to_int(data.get("tid")),
+        "tname": data.get("tname", ""),
+        "copyright": _to_int(data.get("copyright")),
+        "state": _to_int(data.get("state")),
+        "available": True,
+        "status": "normal",
+        "status_code": 0,
+        "status_message": "正常",
+        "stat": {
+            "view": _to_int(stat.get("view")),
+            "danmaku": _to_int(stat.get("danmaku")),
+            "reply": _to_int(stat.get("reply")),
+            "favorite": _to_int(stat.get("favorite")),
+            "coin": _to_int(stat.get("coin")),
+            "share": _to_int(stat.get("share")),
+            "like": _to_int(stat.get("like")),
+            "dislike": _to_int(stat.get("dislike")),
+            "now_rank": _to_int(stat.get("now_rank")),
+            "his_rank": _to_int(stat.get("his_rank")),
+            "evaluation": stat.get("evaluation", ""),
+        },
+        "rights": data.get("rights") or {},
+        "pages": [
+            {
+                "page": _to_int(page.get("page") or index + 1),
+                "cid": _to_int(page.get("cid")),
+                "title": page.get("part") or "",
+                "duration": _to_int(page.get("duration")),
+            }
+            for index, page in enumerate(pages)
+        ],
+    }
+
+
+def _unavailable_video_result(bvid: str, code: int, message: str) -> dict:
+    status, status_message = VIDEO_STATUS_MAP.get(
+        code, ("error", message or f"接口错误 code={code}")
+    )
+    return {
+        "bvid": bvid,
+        "available": False,
+        "status": status,
+        "status_code": code,
+        "status_message": status_message,
+        "message": message,
+    }
 
 
 def _cookies_to_string(cookies: httpx.Cookies) -> str:
@@ -866,38 +937,35 @@ class BiliClient:
     # -----------------------------
     # 视频与收藏
     # -----------------------------
-    def video(self, bvid: str) -> dict:
-        """按 BV 号查询视频信息。"""
-        cache_key = ("video", bvid)
+    def bv_info(self, bvid: str) -> dict:
+        """查询 BV 号视频信息与状态（正常/不存在/不可见/审核中等）。"""
+        bvid = (bvid or "").strip()
+        cache_key = ("bv_info", bvid)
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
-        data = self._get(VIEW_URL, {"bvid": bvid}, action="获取视频信息").get("data") or {}
-        owner = data.get("owner") or {}
-        pages = data.get("pages") or []
-        result = {
-            "bvid": data.get("bvid") or bvid,
-            "aid": _to_int(data.get("aid")),
-            "cid": _to_int((pages[0] if pages else {}).get("cid")),
-            "title": data.get("title", ""),
-            "author": owner.get("name", ""),
-            "author_mid": _to_int(owner.get("mid")),
-            "duration": _to_int(data.get("duration")),
-            "pubtime": _to_int(data.get("pubdate") or data.get("ctime")),
-            "desc": data.get("desc", ""),
-            "cover": data.get("pic", ""),
-            "pages": [
-                {
-                    "page": _to_int(page.get("page") or index + 1),
-                    "cid": _to_int(page.get("cid")),
-                    "title": page.get("part") or "",
-                    "duration": _to_int(page.get("duration")),
-                }
-                for index, page in enumerate(pages)
-            ],
-        }
+        resp = self._get(VIEW_URL, {"bvid": bvid}, check=False, action="获取视频信息")
+        code = _to_int(resp.get("code"))
+        if code != 0:
+            result = _unavailable_video_result(
+                bvid,
+                code,
+                str(resp.get("message") or resp.get("msg") or ""),
+            )
+        else:
+            data = resp.get("data") or {}
+            result = _map_video_info(data, bvid)
         self._cache_set(cache_key, result)
         return result
+
+    def video(self, bvid: str) -> dict:
+        """按 BV 号查询视频信息；视频不可用时抛出 BiliError。"""
+        info = self.bv_info(bvid)
+        if not info.get("available", True):
+            raise BiliError(
+                f"获取视频信息失败：{info.get('status_message') or info.get('message') or info.get('status')}"
+            )
+        return info
 
     def playurl(
         self, bvid: str, cid: int, fnval: int = 16, *, qn: int = 127
@@ -992,8 +1060,7 @@ class BiliClient:
             for item in data.get("list") or []
         ]
 
-    def folder_videos(self, name: str) -> dict:
-        """按名称拉取当前账号指定收藏夹内的全部视频。"""
+    def _find_created_folder(self, name: str) -> tuple[dict, dict]:
         acc = self.account()
         data = (
             self._get(
@@ -1008,6 +1075,22 @@ class BiliClient:
         )
         if target is None:
             raise BiliError(f"未找到名称为《{name}》的收藏夹")
+        return acc, target
+
+    def fav_info(self, name: str) -> dict:
+        """查询指定收藏夹的基本信息（不拉取全部视频）。"""
+        acc, target = self._find_created_folder(name)
+        info = self._normalize_collect(target, "created_folder", acc["mid"])
+        info["source"] = "folder"
+        if not info.get("owner"):
+            info["owner"] = acc["uname"]
+        if not info.get("owner_mid"):
+            info["owner_mid"] = acc["mid"]
+        return info
+
+    def folder_videos(self, name: str) -> dict:
+        """按名称拉取当前账号指定收藏夹内的全部视频。"""
+        acc, target = self._find_created_folder(name)
         result = self._folder_by_id(int(target["id"]))
         if not result["owner"]:
             result["owner"] = acc["uname"]
