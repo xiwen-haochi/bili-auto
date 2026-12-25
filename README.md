@@ -1,265 +1,315 @@
 # bili-auto
 
-自动扫描 B 站收藏夹、获取 UP 主最新动态、将新视频入队，并以最高画质下载合并为 MP4 的异步工具。
+Bilibili API 客户端与本地下载工具，支持扫码登录、UP 主信息与投稿查询、视频/UP 搜索、动态获取、收藏夹与合集查询，以及视频和图文动态的本地下载。
 
-> **免责声明**
->
-> 本项目仅供个人学习与技术研究使用，请勿用于任何商业或违法用途。
->
-> - 下载的视频版权归原作者及 B 站平台所有，请在 24 小时内删除，勿二次传播
-> - 使用本工具须遵守 [哔哩哔哩用户协议](https://www.bilibili.com/blackboard/protocal.html) 及相关法律法规
-> - 因使用本工具导致的账号封禁、法律责任等一切后果由使用者自行承担，与作者无关
+支持两种使用方式：
 
-## 功能
+- Python 导入调用（推荐作为库使用）
+- 命令行调用（安装后提供 `bili` 命令，也支持 `python -m bili_auto`）
 
-- **扫码登录**：浏览器打开页面即可扫码，Cookie 存入 Redis，无需本地文件
-- **收藏夹扫描**：调用 `/scan_fav` 自动扫描指定收藏夹，增量入队新视频，同时自动删除已入队的收藏内容
-- **最高画质下载**：DASH 流优先选最高分辨率 + 最高码率，支持 4K；支持断点续传、失败自动重试
-- **音视频合并**：ffmpeg 合并后自动删除临时 m4s 文件；超大文件自动按大小分割
-- **UP 主动态监控**：检查多个 UP 主是否有新视频，自动入队；支持获取 UP 主全部历史视频动态
-- **关注列表**：获取当前账号关注的所有 UP 主
-- **Redis 状态追踪**：每个视频有独立 hash 记录下载状态（ready / downloading / done / failed），完成后自动过期
-- **下载限流**：每次最多处理配置数量视频，间隔可配，防止封禁
-- **并发保护**：扫描锁 + 下载锁，下载锁可查询实时进度
-- **Cookie 保活**：提供保活接口，可配合定时任务维持登录态
-- **健康检查**：检查 Redis / ffmpeg / B 站接口 / 登录态
-- **API 鉴权**：支持 X-API-Key 请求头鉴权
-- **目录结构**：有收藏夹名时为 `下载目录/fav-收藏夹名/标题.mp4`，否则为 `下载目录/作者名/标题.mp4`
+## 特性
 
-## 依赖
-
-- Python 3.10+
-- Redis
-- ffmpeg（需在系统 PATH 中）
+- 扫码登录与 Cookie 本地持久化
+- 账号信息检查
+- UP 主信息、直播状态、空间投稿搜索
+- 全站关键词视频搜索、UP 主搜索（支持排序、分页聚合）
+- UP 主视频与图文动态获取
+- BV 号视频信息查询
+- 收藏夹查询与批量删除、合集/收藏夹视频查询
+- 收藏的收藏夹/合集列表、指定 UP 创建的收藏夹/合集列表
+- 视频本地下载：DASH 音视频流自动用 ffmpeg 合并，无 DASH 时自动回退 durl 直链/分段拼接，支持断点续传与失败重试
+- 图文动态图片下载，支持多图序号命名
+- 列表命令支持 `--download` 直接下载查到的内容
+- 支持 `--json` 机器可读输出
+- 自动补充 buvid 指纹 Cookie，降低 412 与风控概率
+- 搜索请求自动限速、遇 412/-352/429 等自动刷新指纹并退避重试
+- 相同搜索参数默认缓存 60 秒，多页搜索并发请求
+- 下载支持批量并发、DASH 音视频并行、durl 分段并行，已存在文件直接跳过
 
 ## 安装
 
-**从 PyPI 安装（推荐）：**
+要求 Python >= 3.10，视频合并需要系统安装 `ffmpeg` 并加入 `PATH`。
 
 ```bash
 pip install bili-auto
-# 或
-uv add bili-auto
 ```
 
-## 配置
-
-复制示例文件并按需修改：
+## 命令行使用
 
 ```bash
-cp .env.example .env
+bili --help
+# 未安装时也可以：
+python -m bili_auto --help
 ```
 
-完整环境变量参见 `.env.example`，核心配置如下：
-
-| 变量                          | 默认值        | 说明                                               |
-| ----------------------------- | ------------- | -------------------------------------------------- |
-| `SERVICE_HOST`                | `0.0.0.0`     | 服务监听 IP                                        |
-| `SERVICE_PORT`                | `8000`        | 服务监听端口                                       |
-| `REDIS_HOST`                  | `localhost`   | Redis 主机                                         |
-| `REDIS_PORT`                  | `6379`        | Redis 端口                                         |
-| `REDIS_DB`                    | `0`           | Redis 数据库编号                                   |
-| `REDIS_PASSWORD`              | 无            | Redis 密码（不填则不鉴权）                         |
-| `API_KEY`                     | 无            | API 鉴权密钥，所有请求须携带 `X-API-Key` header    |
-| `DOWNLOAD_DIR`                | `./downloads` | 视频保存根目录                                     |
-| `MAX_DOWNLOADS_PER_RUN`       | `10`          | 每次下载最多处理视频数                             |
-| `DOWNLOAD_INTERVAL_SECONDS`   | `3`           | 视频下载间隔（秒）                                 |
-| `MAX_DOWNLOAD_RETRIES`        | `5`           | 单文件下载最大重试次数                             |
-| `MAX_MP4_SIZE`                | 无            | 合并后 MP4 最大字节数，超出自动分割（如 1g, 500m） |
-| `DOWNLOAD_MODE`               | `bg`          | 下载模式：`bg`（后台异步）或 `sync`（同步等待）    |
-| `DOWNLOAD_LOCK_TTL_SECONDS`   | `7200`        | 下载锁过期时间（秒）                               |
-| `LOGIN_MAX_POLLS`             | `5`           | 登录轮询最大次数                                   |
-| `LOGIN_POLL_INTERVAL_SECONDS` | `10`          | 登录轮询间隔（秒）                                 |
-| `LOGIN_KEY_TTL_SECONDS`       | `600`         | 登录状态 Redis key 过期时间（秒）                  |
-| `SCAN_FAV_LOCK_TTL_SECONDS`   | `1800`        | 扫描锁过期时间（秒）                               |
-| `VIDEO_DONE_TTL_SECONDS`      | `10800`       | done 状态 hash 过期时间（秒）                      |
-
-## 使用
-
-### 1. 启动 API 服务
+### 登录与账号
 
 ```bash
-bili-auto
-# 或（开发模式）
-uvicorn bili_auto.api:app --host 0.0.0.0 --port 8000
+bili login       # 终端显示二维码，手机 B 站扫码登录，Cookie 保存到本地文件
+bili account     # 检查 Cookie 并输出当前登录账号
 ```
 
-### 2. 扫码登录
+Cookie 默认保存在当前用户主目录下的 `~/.config/bili-auto/cookie.txt`（绝对路径，与执行命令时所在目录无关），后续命令会自动读取。
 
-浏览器打开 `http://localhost:8000/login_qrcode`，用 B 站 App 扫码，Cookie 自动写入 Redis。
+Cookie 读取优先级：
 
-### 3. 扫描收藏夹
+1. 命令行显式传入 `--cookie`
+2. 进程环境变量 `BILI_COOKIE`
+3. 当前执行目录 `.env` 文件中的 `BILI_COOKIE`
+4. 本地 Cookie 文件（`BILI_COOKIE_FILE` 指定；未设置时为 `~/.config/bili-auto/cookie.txt`）
+
+`BILI_COOKIE_FILE` 如果写相对路径，会按执行命令时的当前目录解析成绝对路径。
+
+也可以不扫码，直接显式传入 Cookie：
 
 ```bash
-curl "http://localhost:8000/scan_fav?folder_name=我的收藏" \
-  -H "X-API-Key: YOUR_KEY"
+bili --cookie "SESSDATA=...; bili_jct=..." account
+# 或写在子命令后面
+bili account --cookie "SESSDATA=...; bili_jct=..."
 ```
 
-扫描后将新增视频写入下载队列，同时从收藏夹中删除已入队的视频。
+或在当前执行目录创建 `.env` 文件：
 
-### 4. 查看收藏夹内容
+```dotenv
+BILI_COOKIE="SESSDATA=...; bili_jct=..."
+BILI_COOKIE_FILE=./cookie.txt
+BILI_DOWNLOAD_DIR=./downloads
+```
+
+`.env` 只会读取当前执行目录下的文件，不会向上级目录查找；进程环境变量优先级高于 `.env`。
+
+### 搜索
 
 ```bash
-curl "http://localhost:8000/fav_items?folder_name=我的收藏" \
-  -H "X-API-Key: YOUR_KEY"
+# 按关键词搜索视频（默认综合排序前 20 条）
+bili search 美景
+
+# 排序：totalrank 综合、click 播放、pubdate 最新、dm 弹幕、stow 收藏
+bili search 美景 --order pubdate --limit 30
+
+# 搜索视频并下载到本地
+bili search 美景 --order pubdate --limit 1 --download --out ./downloads
+
+# 搜索 UP 主
+bili search-up 美景 --limit 5
 ```
 
-### 5. 执行下载
+### UP 主信息与投稿
 
 ```bash
-# CLI 方式
-bili-downloader
+# UP 主信息
+bili up 123456
 
-# API 方式（后台执行，立即返回）
-curl -X POST http://localhost:8000/download \
-  -H "X-API-Key: YOUR_KEY"
+# 搜索该 UP 主空间内包含关键词的投稿
+bili up 123456 美景
 
-# 查询下载进度
-curl http://localhost:8000/download/status \
-  -H "X-API-Key: YOUR_KEY"
+# 列出全部投稿，支持序号范围 N 或 A-B
+bili up 123456 --all
+bili up 123456 --all --range 20-100
+
+# 查到的投稿直接下载
+bili up 123456 --all --range 1-5 --download
 ```
 
-每次运行最多下载 `MAX_DOWNLOADS_PER_RUN` 个视频。
-
-### 6. UP 主动态监控
-
-**检查多个 UP 主是否有新视频（推荐定时调用）：**
+### 动态
 
 ```bash
-curl "http://localhost:8000/check_up_new_video?uids=123456&uids=789012" \
-  -H "X-API-Key: YOUR_KEY"
+# 获取最近一页动态；--all 翻页获取全部（每页间隔 1~2 秒）
+bili dynamics 123456
+bili dynamics 123456 --all --limit 20
+
+# 只取视频或图文
+bili dynamics 123456 --type video --max-duration 30 --limit 5
+bili dynamics 123456 --type image --limit 3
+
+# 获取并下载视频、图片到本地
+bili dynamics 123456 --type video --limit 2 --download
 ```
 
-逻辑：首次见到该 UID 时记录最新 `dynamic_id`；后续调用若 `dynamic_id` 变化则将新 BV 写入下载队列。
-
-**获取指定 UP 主全部历史视频动态并入队：**
+### 视频信息与下载
 
 ```bash
-curl "http://localhost:8000/up_video_dynamic_all?uid=123456" \
-  -H "X-API-Key: YOUR_KEY"
+# 查询视频信息
+bili bv BV1234567890
+
+# 下载指定 BV、视频链接或 b23.tv 短链，可一次传多个
+bili download BV1234567890
+bili download "https://www.bilibili.com/video/BV1234567890" --out ./downloads
 ```
 
-自动翻页获取全部视频动态，过滤已完成/已入队的 BV 后批量写入下载队列。
-
-### 7. 获取关注列表
+### 收藏夹与合集
 
 ```bash
-curl http://localhost:8000/my_followings \
-  -H "X-API-Key: YOUR_KEY"
+# 查询自己收藏夹内的视频
+bili fav 默认收藏夹
+
+# 下载收藏夹视频
+bili fav 默认收藏夹 --download
+
+# 下载并从收藏夹删除（先下载，下载失败时不会执行删除）
+bili fav 默认收藏夹 --download --delete
+
+# 按 id 查询合集或收藏夹内全部视频（自动识别类型）
+bili collection 100000
+bili collection 100000 --download
+
+# 查询自己收藏的收藏夹与合集
+bili collected
+
+# 查询指定 UP 创建的收藏夹与合集
+bili author 123456
 ```
 
-### 8. Cookie 保活
+### 全局参数
 
-```bash
-curl http://localhost:8000/keep_alive \
-  -H "X-API-Key: YOUR_KEY"
+| 参数 | 说明 |
+|---|---|
+| `--cookie COOKIE` | 登录 Cookie，默认读取 `BILI_COOKIE` 环境变量或本地 Cookie 文件 |
+| `--json` | 以 JSON 格式输出（下载进度写入 stderr） |
+| `--out DIR` | 下载保存目录，默认读取 `BILI_DOWNLOAD_DIR` 或 `./downloads` |
+| `--version` | 显示版本号 |
+
+## Python 导入使用
+
+### 客户端调用
+
+```python
+from bili_auto import BiliClient, BiliError
+
+with BiliClient() as client:  # 自动读取 BILI_COOKIE 或本地 Cookie 文件
+    account = client.account()
+
+    # UP 主信息与投稿
+    info = client.up_info(123456)
+    videos = client.search_up_videos(123456, "美景", start=1, end=20)
+    all_videos = client.search_up_videos(123456)
+
+    # 搜索
+    users = client.search_ups("美景", limit=5)
+    result = client.search_videos("美景", order="pubdate", limit=10)
+
+    # 动态（返回新到旧）
+    dynamics = client.up_dynamics(123456, all_pages=False)
+
+    # 视频信息
+    video = client.video("BV1234567890")
+
+    # 收藏夹与合集
+    folder = client.folder_videos("默认收藏夹")
+    collection = client.collection_videos(100000)
+    collected = client.collected_folders()
+    author_collections = client.up_collections(123456)
 ```
 
-### 9. 健康检查
+需要指定 Cookie 时：
 
-```bash
-curl http://localhost:8000/health
+```python
+from bili_auto import BiliClient
+
+# 显式传入
+with BiliClient("SESSDATA=...; bili_jct=...") as client:
+    print(client.account())
+
+# 不传 cookie 时自动读取：BILI_COOKIE（进程环境变量或当前目录 .env）-> 本地 Cookie 文件
+with BiliClient() as client:
+    print(client.account())
+
+# 不使用 Cookie 访问公开接口
+with BiliClient("") as client:
+    print(client.video("BV1234567890"))
 ```
 
-返回示例：
+除 JSON/列表结果外，接口统一使用常见字段：
 
-```json
-{
-  "overall": "ok",
-  "redis": "ok",
-  "ffmpeg": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
-  "logged_in": true,
-  "bilibili_api": "ok"
-}
+- 视频条目：`bvid`、`aid`、`title`、`author`、`duration`（秒）、`pubtime`（时间戳）
+- 动态条目：`type`（`video` / `image`）、`dynamic_id`、`up_mid`、`author`、`pubtime`
+- 收藏夹/合集：`source`、`id`、`title`、`owner`、`owner_mid`、`videos`
+
+接口失败统一抛出 `BiliError`。
+
+### 扫码登录与 Cookie 文件
+
+```python
+from bili_auto import BiliClient, save_cookie
+
+with BiliClient("") as client:
+    cookie = client.qr_login(on_qr=print)  # on_qr 收到二维码内容，可按需自行渲染
+
+path = save_cookie(cookie)  # 默认保存到 ~/.config/bili-auto/cookie.txt
+print(path)
 ```
 
-| 字段           | 说明                                         |
-| -------------- | -------------------------------------------- |
-| `overall`      | 整体状态：`ok` 全部正常，`degraded` 有项异常 |
-| `redis`        | Redis 连通性（`ok` 或错误信息）              |
-| `ffmpeg`       | ffmpeg 版本行（`ok` 状态下）或错误信息       |
-| `logged_in`    | 是否已有登录 Cookie                          |
-| `bilibili_api` | B 站接口是否可达                             |
+`save_cookie` 默认写入用户主目录下的 `~/.config/bili-auto/cookie.txt`，与当前工作目录无关；可通过 `BILI_COOKIE_FILE` 指定其他路径。
 
-### 10. 定时任务
+也可以直接使用 Cookie 文件辅助函数：
 
-配合 cron 定时执行：
+```python
+from bili_auto import cookie_file_path, load_cookie, save_cookie
 
-```cron
-# 每小时扫描一次收藏夹
-0 * * * * curl -s "http://localhost:8000/scan_fav?folder_name=我的收藏" -H "X-API-Key: YOUR_KEY"
-
-# 每 30 分钟检查一次 UP 主新视频
-*/30 * * * * curl -s "http://localhost:8000/check_up_new_video?uids=123456&uids=789012" -H "X-API-Key: YOUR_KEY"
-
-# 每小时触发一次下载
-30 * * * * curl -s -X POST "http://localhost:8000/download" -H "X-API-Key: YOUR_KEY"
-
-# 每 6 小时保活一次
-0 */6 * * * curl -s "http://localhost:8000/keep_alive" -H "X-API-Key: YOUR_KEY"
+print(cookie_file_path())
+cookie = load_cookie()
 ```
 
-## API 路由一览
+### 下载
 
-| 方法 | 路由                    | 说明                       |
-| ---- | ----------------------- | -------------------------- |
-| GET  | `/`                     | 首页，跳转到二维码登录页   |
-| GET  | `/login_qrcode`         | 扫码登录页面               |
-| GET  | `/login_poll`           | 查询登录轮询状态           |
-| GET  | `/scan_fav`             | 扫描收藏夹并入队           |
-| GET  | `/fav_items`            | 查看收藏夹全部内容         |
-| GET  | `/fav_delete`           | 从收藏夹删除指定视频       |
-| POST | `/download`             | 触发下载队列消费           |
-| GET  | `/download/status`      | 查询下载进度               |
-| GET  | `/up_video_dynamic_all` | 获取 UP 主全部视频动态     |
-| GET  | `/check_up_new_video`   | 检查多个 UP 主新视频       |
-| GET  | `/my_followings`        | 获取关注列表               |
-| GET  | `/keep_alive`           | Cookie 保活                |
-| GET  | `/health`               | 健康检查                   |
-| GET  | `/docs`                 | OpenAPI 文档（Swagger UI） |
+```python
+from bili_auto import BiliClient, Downloader
 
-## 项目结构
+with BiliClient() as client:
+    with Downloader(client, "./downloads", progress=print) as dl:
+        # 按 BV、视频链接或 b23 短链下载单个视频
+        bvid = dl.resolve_bvid("https://www.bilibili.com/video/BV1234567890")
+        path = dl.download_bvid(bvid)
 
-```
-bili-auto/
-├── src/
-│   └── bili_auto/
-│       ├── __init__.py         # 包初始化
-│       ├── api.py              # FastAPI 应用入口，路由定义（仅编排）
-│       ├── bilibili_api.py     # B 站 API 交互层（登录轮询、收藏扫描、动态获取）
-│       ├── config.py           # 统一配置管理（环境变量加载）
-│       ├── downloader.py       # 下载核心（断点续传、队列消费、ffmpeg 合并/分割）
-│       ├── redis_client.py     # Redis 连接与数据读写操作
-│       ├── templates.py        # 登录页面 HTML 模板
-│       └── utils.py            # 通用工具函数（WBI 签名、文件名清洗、码流选择等）
-├── .env.example                # 配置示例
-├── pyproject.toml
-├── logs/                       # 日志目录（自动创建）
-└── downloads/                  # 视频下载目录（自动创建）
+        # 批量下载视频列表（条目含 bvid、title，下载后自动补充 path 字段）
+        videos = client.search_videos("美景", order="pubdate", limit=2)
+        paths = dl.download_videos(videos, subject="美景")
+
+        # 下载动态（视频自动识别，图文下载全部图片）
+        dynamics = client.up_dynamics(123456, all_pages=False)
+        dl.download_dynamic(dynamics[0])
+
+        # 单独下载图文动态图片
+        dl.download_images(
+            {
+                "dynamic_id": "1234567890123456789",
+                "title": "图片动态",
+                "pics": ["https://i0.hdslb.com/bfs/new_dyn/xxx.png"],
+            },
+            subject="测试作者",
+        )
 ```
 
-## Redis 数据结构
+下载目录结构：
 
-| Key                     | 类型   | 说明                                                  |
-| ----------------------- | ------ | ----------------------------------------------------- |
-| `bili:downloaded`       | Set    | 已完成下载的 BV 号                                    |
-| `bili:auth:cookie`      | String | 当前登录 Cookie                                       |
-| `bili:video:{bvid}`     | Hash   | 单视频状态（download: ready/downloading/done/failed） |
-| `bili:login:{key}`      | Hash   | 二维码登录状态，10 分钟过期                           |
-| `bili:scan_fav:lock`    | String | 扫描锁                                                |
-| `bili:download:lock`    | String | 下载锁，值格式 `{done}-{total}` 记录进度              |
-| `bili:up:dynamic:{uid}` | String | UP 主最新视频动态 id_str，用于检测更新                |
+```text
+downloads/
+├── 作者或收藏夹名/
+│   └── 视频标题.mp4
+└── 作者或收藏夹名/
+    └── 动态ID_标题[_序号].jpg
+```
 
-## OpenAPI 文档
+已存在的非空目标文件会自动跳过；图片先写入 `.part` 临时文件，完成后重命名；视频先下载到临时目录，合并成功后再移动到目标路径。
 
-启动服务后，访问 `http://localhost:8000/docs` 查看 Swagger UI 在线文档。
+## 环境变量与 `.env`
 
-## TODO（计划功能）
+以下配置既可以通过进程环境变量设置，也可以写在当前执行目录的 `.env` 文件中；进程环境变量优先于 `.env`。
 
-- [ ] **下载通知**：下载完成/失败时通过 Webhook（企业微信、飞书、Telegram 等）推送通知
-- [ ] **简易 Web UI**：一个轻量前端页面，展示队列状态、下载进度和历史记录
-- [ ] **下载格式可选**：支持仅下载音频流并转为 MP3
-- [ ] **自动重试失败任务**：定时扫描 `failed` 状态的视频并重新入队
-- [ ] **带宽限制**：支持配置下载速度上限，避免占满带宽
-- [ ] **Docker 部署**：提供 Dockerfile 和 docker-compose.yml，一键部署
-- [ ] **多账号支持**：支持切换多个 B 站账号的 Cookie，按账号隔离下载目录
+| 变量 | 说明 |
+|---|---|
+| `BILI_COOKIE` | 登录 Cookie；未使用 `--cookie` 或显式传入 `BiliClient(cookie=...)` 时读取 |
+| `BILI_COOKIE_FILE` | 自定义本地 Cookie 文件路径；默认 `~/.config/bili-auto/cookie.txt`，相对路径按当前执行目录解析 |
+| `BILI_DOWNLOAD_DIR` | 默认下载保存目录；未传 `--out` 时使用，默认 `./downloads`，相对路径按当前执行目录解析 |
+
+## 注意事项
+
+- 部分接口（收藏夹、个人账号、空间投稿搜索等）需要有效登录 Cookie。
+- 搜索接口已内置自动补充 buvid 指纹、请求间隔控制和指数退避重试；如仍遇到 412/风控，可稍后重试或使用登录 Cookie。
+- 相同搜索参数的查询结果默认缓存 60 秒，可通过 `BiliClient(cache_ttl=0)` 关闭，通过 `max_retries=0` 关闭自动重试。
+- 下载默认并发数为 4，可通过 `Downloader(..., max_workers=4)` 调整；媒体下载请求不携带登录 Cookie。
+- 下载高清晰度视频通常需要登录 Cookie；ffmpeg 缺失时 DASH 合并会报错。
+
+## License
+
+MIT

@@ -1,691 +1,346 @@
-"""
-视频下载核心模块。
+#!/usr/bin/env python3
+"""Bilibili 视频 / 图片本地下载：DASH 流合并、durl 分段、断点续传与并发下载。"""
 
-负责从 B 站获取视频信息、下载音视频流、合并/分割文件，
-以及消费 ready 队列。
+from __future__ import annotations
 
-可独立作为 CLI 运行（python -m bili_auto.downloader），
-也可被 api.py 中的 /download 端点触发。
-"""
-
-import asyncio
-import logging
-import random
-import sys
-from logging.handlers import TimedRotatingFileHandler
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
-from tqdm import tqdm
 
-from bili_auto.config import (
-    BASE_HEADERS,
-    DOWNLOAD_CLIENT_TIMEOUT,
-    DOWNLOAD_DIR,
-    DOWNLOAD_INTERVAL_JITTER,
-    DOWNLOAD_INTERVAL_SECONDS,
-    DOWNLOAD_LOCK_KEY,
-    DOWNLOAD_MODE,
-    LOG_DIR,
-    MAX_DOWNLOAD_RETRIES,
-    MAX_DOWNLOADS_PER_RUN,
-    MAX_MP4_SIZE,
-    MAX_PLAY_URL_RETRIES,
-    PLAYURL_RATE_LIMIT_BACKOFF_BASE,
-    PLAYURL_RATE_LIMIT_MAX_DELAY,
-    VIDEO_DONE_TTL_SECONDS,
-    VIDEO_REDIS_PREFIX,
-)
-from bili_auto.redis_client import (
-    acquire_download_lock,
-    add_video_downloaded,
-    get_max_downloads_per_run,
-    get_video_folder_name,
-    load_cookie,
-    mark_video_status,
-    r,
-    release_download_lock,
-    update_lock_progress,
-    video_state_key,
-)
-from bili_auto.utils import (
-    fetch_json,
-    get_stream_url,
-    now_iso,
-    sanitize_title,
-    select_best_audio_stream,
-    select_best_video_stream,
-)
+from .client import DEFAULT_HEADERS, BiliClient, BiliError, create_http_client
 
-# -----------------------------
-# 日志配置（下载专用，按天轮转）
-# -----------------------------
-_file_handler = TimedRotatingFileHandler(
-    filename=str(LOG_DIR / "downloader.log"),
-    when="midnight",
-    interval=1,
-    backupCount=30,
-    encoding="utf-8",
-    utc=False,
-)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        _file_handler,
-    ],
-)
-logger = logging.getLogger(__name__)
+IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "gif")
+B23_HOSTS = frozenset({"b23.tv", "www.b23.tv"})
 
 
-# -----------------------------
-# 媒体下载与处理
-# -----------------------------
-async def download_file(client: httpx.AsyncClient, url: str, dest: Path) -> None:
-    """异步下载单个媒体文件，支持断点续传，失败自动重试。
-
-    Args:
-        client: 共享的 httpx AsyncClient 实例。
-        url: 媒体文件下载地址。
-        dest: 本地目标文件路径。
-
-    Raises:
-        httpx.TransportError: 重试次数耗尽后抛出。
-    """
-    for attempt in range(1, MAX_DOWNLOAD_RETRIES + 1):
-        downloaded = dest.stat().st_size if dest.exists() else 0
-
-        extra_headers = {
-            "Range": f"bytes={downloaded}-",
-            "Connection": "close",
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "*/*",
-            "Referer": "https://www.bilibili.com",
-        }
-
-        try:
-            async with client.stream("GET", url, headers=extra_headers) as resp:
-                if resp.status_code == 416:
-                    return
-
-                if resp.status_code in (429, 503):
-                    await asyncio.sleep(5)
-                    continue
-
-                resp.raise_for_status()
-
-                total = downloaded + int(resp.headers.get("content-length", 0))
-
-                with (
-                    dest.open("ab" if downloaded > 0 else "wb") as file_obj,
-                    tqdm(
-                        total=total,
-                        initial=downloaded,
-                        unit="B",
-                        unit_scale=True,
-                        desc=dest.name,
-                    ) as progress_bar,
-                ):
-                    async for chunk in resp.aiter_bytes(chunk_size=16384):
-                        if chunk:
-                            file_obj.write(chunk)
-                            progress_bar.update(len(chunk))
-
-            return
-
-        except httpx.TransportError as exc:
-            if attempt == MAX_DOWNLOAD_RETRIES:
-                raise
-
-            wait = min(2**attempt, 60)
-            logger.warning(
-                "下载中断（第 %d/%d 次），%d 秒后续传：%s",
-                attempt,
-                MAX_DOWNLOAD_RETRIES,
-                wait,
-                exc,
-            )
-            await asyncio.sleep(wait)
+def sanitize_name(text: str, fallback: str = "未命名", max_len: int = 80) -> str:
+    """清洗成安全的文件名 / 路径片段：去掉非法字符和控制字符，限制长度。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', "_", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".")
+    return cleaned[:max_len].strip() or fallback
 
 
-async def merge_av(video_file: Path, audio_file: Path, output_file: Path) -> None:
-    """使用异步子进程调用 ffmpeg 合并音视频。
-
-    Args:
-        video_file: 视频流文件路径。
-        audio_file: 音频流文件路径。
-        output_file: 合并后的 mp4 输出路径。
-
-    Raises:
-        RuntimeError: ffmpeg 执行失败时抛出。
-    """
-    process = await asyncio.create_subprocess_exec(
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(video_file),
-        "-i",
-        str(audio_file),
-        "-c",
-        "copy",
-        str(output_file),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    await process.communicate()
-    if process.returncode != 0:
-        raise RuntimeError("ffmpeg 合并失败，请确认本机已安装 ffmpeg")
+def _image_ext(url: str) -> str:
+    path = url.split("?")[0].split("@")[0].lower()
+    for ext in IMAGE_EXTS:
+        if path.endswith("." + ext):
+            return ext
+    return "jpg"
 
 
-async def _merge_durl_segments(segment_files: list[Path], output_file: Path) -> None:
-    """使用 ffmpeg concat 协议合并多段 durl mp4 片段。
-
-    durl 格式的视频可能被 B 站切分为多段（通常每段约 6 分钟），
-    下载后需用本函数合并为一个完整 mp4 文件，无需重新编码。
-
-    Args:
-        segment_files: 按播放顺序排列的分段文件路径列表。
-        output_file: 合并后的 mp4 输出路径。
-
-    Raises:
-        RuntimeError: ffmpeg 执行失败时抛出。
-    """
-    concat_input = "|".join(str(p) for p in segment_files)
-    process = await asyncio.create_subprocess_exec(
-        "ffmpeg",
-        "-y",
-        "-i",
-        f"concat:{concat_input}",
-        "-c",
-        "copy",
-        str(output_file),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    await process.communicate()
-    if process.returncode != 0:
-        raise RuntimeError("ffmpeg 合并 durl 分段失败，请确认本机已安装 ffmpeg")
+def _stream_url(stream: dict) -> str | None:
+    return stream.get("baseUrl") or stream.get("base_url")
 
 
-async def _probe_duration(path: Path) -> float:
-    """用 ffprobe 读取媒体文件的总时长（秒）。
-
-    Args:
-        path: 待探测的媒体文件路径。
-
-    Returns:
-        浮点数秒数，例如 3723.45。
-
-    Raises:
-        RuntimeError: ffprobe 失败或输出无法解析时抛出。
-    """
-    process = await asyncio.create_subprocess_exec(
-        "ffprobe",
-        "-v",
-        "quiet",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(path),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    stdout, _ = await process.communicate()
-    if process.returncode != 0:
-        raise RuntimeError("ffprobe 探测时长失败，请确认本机已安装 ffmpeg")
+def _run_ffmpeg(args: list[str]) -> None:
     try:
-        return float(stdout.strip())
-    except ValueError as exc:
-        raise RuntimeError(f"ffprobe 返回无法解析的时长：{stdout!r}") from exc
+        proc = subprocess.run(
+            ["ffmpeg", "-y", *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise BiliError("未找到 ffmpeg，请先安装并加入 PATH") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "ignore")[-300:]
+        raise BiliError(f"ffmpeg 执行失败：{detail}")
 
 
-async def split_mp4(source: Path, max_bytes: int) -> list[Path]:
-    """将超大 mp4 按指定字节上限分割为多段，在关键帧处切割，无需重新编码。
+class Downloader:
+    DOWNLOAD_RETRIES = 10
+    CHUNK_SIZE = 4 * 1024 * 1024
 
-    输出文件命名规则：在原文件名（不含扩展名）后追加三位 1 起始序号，例如：
-      标题.mp4  →  标题_001.mp4、标题_002.mp4、标题_003.mp4
-
-    Args:
-        source:    待分割的源 mp4 文件路径。
-        max_bytes: 每段的字节上限。
-
-    Returns:
-        分割后生成的所有段文件路径列表，按序号升序排列。
-
-    Raises:
-        RuntimeError: ffprobe 或 ffmpeg 失败时抛出。
-    """
-    file_size = source.stat().st_size
-    total_duration = await _probe_duration(source)
-
-    seconds_per_segment = (max_bytes / file_size) * total_duration
-
-    stem = source.stem
-    output_dir = source.parent
-    pattern = output_dir / f"{stem}_%03d.mp4"
-
-    process = await asyncio.create_subprocess_exec(
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(source),
-        "-c",
-        "copy",
-        "-f",
-        "segment",
-        "-segment_time",
-        f"{seconds_per_segment:.3f}",
-        "-reset_timestamps",
-        "1",
-        "-segment_start_number",
-        "1",
-        str(pattern),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    await process.communicate()
-    if process.returncode != 0:
-        raise RuntimeError("ffmpeg 分割失败，请确认本机已安装 ffmpeg")
-
-    parts = sorted(output_dir.glob(f"{stem}_???.mp4"))
-    return parts
-
-
-# -----------------------------
-# playurl API 辅助函数：带风控退避重试
-# -----------------------------
-# B 站 playurl API 错误码 87008 表示当前请求触发频率风控，
-# 需要等待一段时间后重试（指数退避）。
-_PLAYURL_87008_RETRIES = 5  # 87008 风控专用重试次数
-
-
-async def _fetch_playurl(
-    client: httpx.AsyncClient,
-    bvid: str,
-    cid: int,
-    params: dict | None = None,
-) -> dict:
-    """调用 B 站 playurl API，针对 87008 风控错误做指数退避重试。
-
-    当返回 code=87008 时，自动等待递增时长后重试；
-    其他非 0 错误码直接抛出 RuntimeError。
-
-    Args:
-        client: 共享的 httpx AsyncClient 实例。
-        bvid: 视频 BV 号（仅用于日志）。
-        cid: 视频分 P 的 cid。
-        params: 额外的查询参数（如 fnval 等）。
-
-    Returns:
-        playurl API 的完整 JSON 响应。
-
-    Raises:
-        RuntimeError: 非 87008 错误或 87008 重试耗尽后抛出。
-    """
-    base_params = {"bvid": bvid, "cid": cid, "qn": 127, "fourk": 1}
-    if params:
-        base_params.update(params)
-
-    for attempt in range(1, _PLAYURL_87008_RETRIES + 1):
-        resp = await fetch_json(
-            client,
-            "https://api.bilibili.com/x/player/playurl",
-            params=base_params,
+    def __init__(
+        self,
+        client: BiliClient,
+        out_dir: str | Path = "./downloads",
+        progress: Callable[[str], None] | None = None,
+        *,
+        max_workers: int = 4,
+    ) -> None:
+        self.client = client
+        self.out_dir = Path(out_dir).expanduser()
+        self.max_workers = max(1, max_workers)
+        self._log = progress or (lambda _msg: None)
+        # 媒体直链由 playurl/动态接口签发，下载只带 UA 与 Referer，不携带登录 Cookie，
+        # 避免跟随 CDN 重定向时把 Cookie 泄露到第三方域名。
+        self._http = create_http_client(
+            dict(DEFAULT_HEADERS),
+            httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
         )
 
-        code = resp.get("code", 0)
-        if code == 0:
-            return resp
+    def __enter__(self) -> "Downloader":
+        return self
 
-        # 87008 风控限流：指数退避后重试
-        if code == 87008:
-            if attempt == _PLAYURL_87008_RETRIES:
-                raise RuntimeError(
-                    f"获取播放地址失败（87008 风控，已重试 {_PLAYURL_87008_RETRIES} 次）：{resp}"
-                )
-            delay = min(
-                PLAYURL_RATE_LIMIT_BACKOFF_BASE * (2 ** (attempt - 1)),
-                PLAYURL_RATE_LIMIT_MAX_DELAY,
-            )
-            # 加随机抖动，避免多线程/多进程同时重试的惊群效应
-            jitter = random.uniform(0, delay * 0.3)
-            total_delay = delay + jitter
-            logger.warning(
-                "BV %s playurl 触发风控 87008，第 %d/%d 次重试，等待 %.1f 秒",
-                bvid,
-                attempt,
-                _PLAYURL_87008_RETRIES,
-                total_delay,
-            )
-            await asyncio.sleep(total_delay)
-            continue
+    def __exit__(self, *exc) -> None:
+        self.close()
 
-        # 其他非 0 错误：不重试，直接抛
-        raise RuntimeError(f"获取播放地址失败：{resp}")
+    def close(self) -> None:
+        self._http.close()
 
+    # -----------------------------
+    # 下载入口
+    # -----------------------------
+    def resolve_bvid(self, text: str) -> str:
+        """从 BV 号、视频链接或 b23 短链中提取 BV 号。"""
+        text = (text or "").strip()
+        if not text:
+            raise BiliError("无法识别 BV 号：输入为空")
+        candidate = text if "://" in text else "https://" + text
+        host = urlparse(candidate).hostname or ""
+        if host in B23_HOSTS:
+            try:
+                response = self._http.get(candidate)
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise BiliError(f"解析短链失败：{exc}") from exc
+            text = str(response.url)
+        match = re.search(r"BV[0-9A-Za-z]{10}", text)
+        if not match:
+            raise BiliError(f"无法识别 BV 号：{text}")
+        return match.group(0)
 
-# -----------------------------
-# 单视频下载流程
-# -----------------------------
-async def download_bv(bvid: str, cookie: str) -> None:
-    """下载指定 BV 视频，并自动选择当前可用的最高画质。
+    def _ensure_inside(self, path: Path) -> Path:
+        base = self.out_dir.resolve()
+        resolved = path.resolve()
+        if resolved != base and base not in resolved.parents:
+            raise BiliError(f"非法输出路径：{path}")
+        return path
 
-    Args:
-        bvid: 视频 BV 号。
-        cookie: 登录后的 Cookie 字符串。
-
-    Raises:
-        RuntimeError: 获取视频信息或播放地址失败时抛出。
-    """
-    logger.info("开始下载 BV: %s", bvid)
-
-    headers = {"Cookie": cookie, **BASE_HEADERS}
-
-    async with httpx.AsyncClient(
-        headers=headers,
-        follow_redirects=True,
-        timeout=DOWNLOAD_CLIENT_TIMEOUT,
-    ) as client:
-        view_resp = await fetch_json(
-            client,
-            "https://api.bilibili.com/x/web-interface/view",
-            params={"bvid": bvid},
+    def _video_target(self, subject: str, title: str, bvid: str) -> Path:
+        return (
+            self.out_dir
+            / sanitize_name(subject)
+            / f"{sanitize_name(title, fallback=bvid)}.mp4"
         )
 
-        if view_resp.get("code") != 0:
-            raise RuntimeError(f"获取视频信息失败：{view_resp}")
+    def download_bvid(
+        self, bvid: str, *, title: str = "", subject: str = ""
+    ) -> Path:
+        """下载单个视频到本地：out_dir/收藏夹或作者/标题.mp4。"""
+        bvid = (bvid or "").strip()
+        if not bvid:
+            raise BiliError("缺少 BV 号")
+        title = (title or "").strip()
+        subject = (subject or "").strip()
+        target: Path | None = None
+        # 已知标题和分组时先检查本地文件，重复执行可完全跳过接口请求
+        if title and subject:
+            target = self._ensure_inside(self._video_target(subject, title, bvid))
+            if target.exists() and target.stat().st_size > 0:
+                self._log(f"已存在，跳过：{target}")
+                return target
 
-        view = view_resp["data"]
-        title = view["title"]
-        author = view["owner"]["name"]
-        cid = view["pages"][0]["cid"]
+        info = self.client.video(bvid)
+        cid = info["cid"]
+        if not cid:
+            raise BiliError(f"视频缺少 cid，无法下载：{bvid}")
+        title = title or info["title"]
+        subject = subject or info["author"] or "未知作者"
+        if target is None:
+            target = self._ensure_inside(self._video_target(subject, title, bvid))
+            if target.exists() and target.stat().st_size > 0:
+                self._log(f"已存在，跳过：{target}")
+                return target
 
-        folder_name = await get_video_folder_name(bvid)
-        if folder_name:
-            folder_name = f"fav-{sanitize_title(folder_name)}"
+        self._log(f"开始下载：{bvid} {title}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="bili_auto_") as tmp:
+            tmp_dir = Path(tmp)
+            temp_output = tmp_dir / "output.mp4"
+            self._download_video(bvid, cid, tmp_dir, temp_output)
+            shutil.move(str(temp_output), str(target))
+        self._log(f"保存完成：{target}")
+        return target
 
-        play_resp = await _fetch_playurl(client, bvid, cid, params={"fnval": 16})
+    def download_images(self, item: dict, subject: str = "") -> list[Path]:
+        """下载图文动态的全部图片到本地：out_dir/作者/dynamic_id_标题[_序号].ext。"""
+        pics = [p for p in item.get("pics") or [] if p]
+        if not pics:
+            raise BiliError(f"图片动态缺少 pics：{item.get('dynamic_id', '')}")
+        folder = sanitize_name(subject or item.get("author") or "未知作者")
+        dynamic_id = str(item.get("dynamic_id") or "图片").strip()
+        title_source = item.get("title") or dynamic_id
+        total = len(pics)
+        self._log(
+            f"开始下载图片动态：{dynamic_id} {item.get('title', '')}（{total} 张）"
+        )
 
-        safe_author = sanitize_title(author)
-        clean_title = sanitize_title(title)
+        targets: list[Path] = []
+        tasks: list[tuple[str, Path]] = []
+        for index, url in enumerate(pics, 1):
+            ext = _image_ext(url)
+            suffix = f"_{index}" if total > 1 else ""
+            title = sanitize_name(title_source, max_len=80 - len(suffix))
+            target = self._ensure_inside(
+                self.out_dir
+                / folder
+                / f"{sanitize_name(dynamic_id, max_len=40)}_{title}{suffix}.{ext}"
+            )
+            targets.append(target)
+            if target.exists() and target.stat().st_size > 0:
+                self._log(f"已存在，跳过：{target}")
+            else:
+                tasks.append((url, target))
 
-        if folder_name:
-            video_dir = DOWNLOAD_DIR / folder_name
-        else:
-            video_dir = DOWNLOAD_DIR / safe_author
+        def save_image(url: str, target: Path) -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_name(target.name + ".part")
+            self._download_file(url, part)
+            part.replace(target)
+            self._log(f"保存完成：{target}")
 
-        video_dir.mkdir(parents=True, exist_ok=True)
+        if len(tasks) == 1:
+            save_image(*tasks[0])
+        elif tasks:
+            with ThreadPoolExecutor(
+                max_workers=min(self.max_workers, len(tasks))
+            ) as pool:
+                futures = [
+                    pool.submit(save_image, url, target) for url, target in tasks
+                ]
+                for future in futures:
+                    future.result()
+        return targets
 
-        output_file = video_dir / f"{clean_title}.mp4"
+    def download_videos(
+        self, videos: list[dict], subject: str = ""
+    ) -> list[Path]:
+        """批量下载视频列表（条目需含 bvid、title），下载路径写回条目 path 字段。"""
+        if not videos:
+            return []
 
-        dash = play_resp.get("data", {}).get("dash", {})
+        def run(video: dict) -> Path:
+            path = self.download_bvid(
+                video["bvid"],
+                title=video.get("title", ""),
+                subject=subject or video.get("author", ""),
+            )
+            video["path"] = str(path)
+            return path
+
+        if len(videos) == 1 or self.max_workers <= 1:
+            return [run(video) for video in videos]
+        workers = min(self.max_workers, len(videos))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run, video) for video in videos]
+            return [future.result() for future in futures]
+
+    def download_dynamic(self, item: dict, subject: str = "") -> list[Path]:
+        """下载一条动态：视频下载到 mp4，图文下载全部图片，路径写回条目。"""
+        if item.get("type") == "video":
+            path = self.download_bvid(
+                item["bv"],
+                title=item.get("title", ""),
+                subject=subject or item.get("author", ""),
+            )
+            item["path"] = str(path)
+            return [path]
+        paths = self.download_images(item, subject=subject)
+        item["paths"] = [str(path) for path in paths]
+        return paths
+
+    # -----------------------------
+    # 视频流下载
+    # -----------------------------
+    def _download_streams(self, streams: list[tuple[str, Path]]) -> None:
+        if len(streams) == 1:
+            url, dest = streams[0]
+            self._download_file(url, dest)
+            return
+        with ThreadPoolExecutor(
+            max_workers=min(self.max_workers, len(streams))
+        ) as pool:
+            futures = [
+                pool.submit(self._download_file, url, dest) for url, dest in streams
+            ]
+            for future in futures:
+                future.result()
+
+    def _download_video(
+        self, bvid: str, cid: int, tmp_dir: Path, output: Path
+    ) -> None:
+        play = self.client.playurl(bvid, cid, fnval=16)
+        dash = play.get("dash") or {}
         videos = dash.get("video") or []
         audios = dash.get("audio") or []
-
-        # 用于标记当前视频使用的是 DASH 模式还是 durl 回退模式
-        is_dash = False
-
         if videos and audios:
-            # DASH 模式：分别下载视频流和音频流，之后用 ffmpeg 合并
-            # 外层重试：download_file 内层重试耗尽后，重新请求 playurl API
-            # 获取新的 CDN 地址再尝试，避免始终撞同一个不稳定的 CDN 节点
-            is_dash = True
-
-            for play_attempt in range(1, MAX_PLAY_URL_RETRIES + 1):
-                best_video = select_best_video_stream(videos)
-                best_audio = select_best_audio_stream(audios)
-                video_url = get_stream_url(best_video)
-                audio_url = get_stream_url(best_audio)
-
-                if not video_url or not audio_url:
-                    raise RuntimeError(f"无法解析 DASH 音视频下载地址：{play_resp}")
-
-                video_file = video_dir / f"{bvid}_video.m4s"
-                audio_file = video_dir / f"{bvid}_audio.m4s"
-
-                try:
-                    await download_file(client, video_url, video_file)
-                    await download_file(client, audio_url, audio_file)
-                    break  # 下载成功，退出外层重试循环
-                except httpx.TransportError:
-                    if play_attempt == MAX_PLAY_URL_RETRIES:
-                        raise
-
-                    logger.warning(
-                        "BV %s DASH 下载失败（第 %d/%d 次），" "将重新获取播放地址",
-                        bvid,
-                        play_attempt,
-                        MAX_PLAY_URL_RETRIES,
-                    )
-
-                    # 删除部分下载的文件
-                    video_file.unlink(missing_ok=True)
-                    audio_file.unlink(missing_ok=True)
-
-                    # 重新请求 playurl API，获取新的 CDN 地址
-                    play_resp = await _fetch_playurl(
-                        client, bvid, cid, params={"fnval": 16}
-                    )
-
-                    dash = play_resp.get("data", {}).get("dash", {})
-                    videos = dash.get("video") or []
-                    audios = dash.get("audio") or []
-
-                    if not videos or not audios:
-                        raise RuntimeError(
-                            "重新获取播放地址后仍无 DASH 流，"
-                            "建议降级为 durl 模式手动处理"
-                        )
-        else:
-            # durl 回退模式：部分视频无 DASH 流，使用传统直链 mp4
-            # 注意：fnval=16 请求下非DASH视频的 durl 可能不完整（仅预览片段），
-            # 需用 fnval=1 重新请求以获取完整分段
-            logger.info("BV %s 无 DASH 流，切换到 durl（非DASH）格式下载", bvid)
-
-            durl_play_resp = await _fetch_playurl(
-                client, bvid, cid, params={"fnval": 1}
+            best_video = max(
+                videos,
+                key=lambda s: (
+                    int(s.get("id") or 0),
+                    int(s.get("height") or 0),
+                    int(s.get("bandwidth") or 0),
+                ),
             )
-
-            durl_list = durl_play_resp.get("data", {}).get("durl") or []
-            if not durl_list:
-                raise RuntimeError(f"当前视频未返回 DASH 音视频流，也无 durl 直链")
-
-            if len(durl_list) == 1:
-                # 单段 durl：直接下载即为完整 mp4
-                # 同样增加外层重试，避免单个 CDN 节点不稳定
-                for play_attempt in range(1, MAX_PLAY_URL_RETRIES + 1):
-                    video_url = durl_list[0].get("url")
-                    if not video_url:
-                        raise RuntimeError("无法解析 durl 下载地址")
-                    try:
-                        await download_file(client, video_url, output_file)
-                        break
-                    except httpx.TransportError:
-                        if play_attempt == MAX_PLAY_URL_RETRIES:
-                            raise
-                        logger.warning(
-                            "BV %s durl 下载失败（第 %d/%d 次），" "将重新获取播放地址",
-                            bvid,
-                            play_attempt,
-                            MAX_PLAY_URL_RETRIES,
-                        )
-                        output_file.unlink(missing_ok=True)
-                        durl_play_resp = await _fetch_playurl(
-                            client, bvid, cid, params={"fnval": 1}
-                        )
-                        durl_list = durl_play_resp.get("data", {}).get("durl") or []
-                        if not durl_list:
-                            raise RuntimeError("重新获取后无 durl 直链")
-            else:
-                # 多段 durl：逐段下载，然后用 ffmpeg concat 合并
-                segment_files: list[Path] = []
-                for i, segment in enumerate(durl_list, 1):
-                    seg_url = segment.get("url")
-                    if not seg_url:
-                        logger.warning(
-                            "durl 第 %d 段无有效 URL，跳过", segment.get("order", i)
-                        )
-                        continue
-                    seg_file = video_dir / f"{bvid}_seg_{i:03d}.mp4"
-                    await download_file(client, seg_url, seg_file)
-                    segment_files.append(seg_file)
-
-                if not segment_files:
-                    raise RuntimeError("durl 分段均无有效下载地址")
-
-                logger.info("BV %s durl 共 %d 段，开始合并", bvid, len(segment_files))
-                await _merge_durl_segments(segment_files, output_file)
-                for sf in segment_files:
-                    sf.unlink(missing_ok=True)
-
-    # DASH 模式需要在退出 client 上下文后合并音视频
-    if is_dash:
-        await merge_av(video_file, audio_file, output_file)
-        video_file.unlink(missing_ok=True)
-        audio_file.unlink(missing_ok=True)
-
-    if MAX_MP4_SIZE is not None and output_file.stat().st_size > MAX_MP4_SIZE:
-        file_mb = output_file.stat().st_size / 1024 / 1024
-        limit_mb = MAX_MP4_SIZE / 1024 / 1024
-        logger.info(
-            "文件 %.1f MB 超出上限 %.1f MB，开始分割：%s",
-            file_mb,
-            limit_mb,
-            output_file.name,
-        )
-        parts = await split_mp4(output_file, MAX_MP4_SIZE)
-        output_file.unlink(missing_ok=True)
-        logger.info("分割完成，共 %d 段：%s", len(parts), [p.name for p in parts])
-    else:
-        logger.info("下载完成: %s", output_file)
-
-
-# -----------------------------
-# 队列消费与入口
-# -----------------------------
-async def process_ready_queue() -> None:
-    """扫描 bili:video:* hash，找出 download=ready 的条目逐个下载。
-
-    每次最多处理 MAX_DOWNLOADS_PER_RUN 个。
-    每处理完一条（无论成功或失败）都会调用 update_lock_progress 刷新进度。
-    """
-    cookie = await load_cookie()
-    if not cookie:
-        raise RuntimeError("未找到登录 Cookie，请先完成扫码登录")
-
-    ready_bvs: list[str] = []
-    async for key in r.scan_iter(f"{VIDEO_REDIS_PREFIX}*"):
-        status = await r.hget(key, "download")
-        if status == "ready":
-            ready_bvs.append(key[len(VIDEO_REDIS_PREFIX) :])
-    ready_bvs.sort()
-
-    if not ready_bvs:
-        logger.info("ready 队列为空，无需下载")
-        return
-
-    # 动态读取单轮最大下载数：优先 Redis，Redis 无值时回退到 .env / 默认值
-    max_per_run = await get_max_downloads_per_run()
-    if max_per_run is None:
-        max_per_run = MAX_DOWNLOADS_PER_RUN
-
-    batch = ready_bvs[:max_per_run]
-    logger.info("本次共 %d 个待下载视频，最多处理 %d 个", len(ready_bvs), len(batch))
-
-    await update_lock_progress(0, len(batch))
-
-    for idx, bvid in enumerate(batch):
-        await mark_video_status(
-            bvid,
-            {
-                "bvid": bvid,
-                "download": "downloading",
-                "updated_at": now_iso(),
-            },
-        )
-
-        try:
-            await download_bv(bvid, cookie)
-            await add_video_downloaded(bvid)
-            await mark_video_status(
-                bvid,
-                {
-                    "bvid": bvid,
-                    "download": "done",
-                    "error": "",
-                    "downloaded_at": now_iso(),
-                    "updated_at": now_iso(),
-                },
+            best_audio = max(audios, key=lambda s: int(s.get("bandwidth") or 0))
+            video_url = _stream_url(best_video)
+            audio_url = _stream_url(best_audio)
+            if not video_url or not audio_url:
+                raise BiliError(f"无法解析 DASH 下载地址：{bvid}")
+            video_file = tmp_dir / "video.m4s"
+            audio_file = tmp_dir / "audio.m4s"
+            self._download_streams(
+                [(video_url, video_file), (audio_url, audio_file)]
             )
-            await r.expire(video_state_key(bvid), VIDEO_DONE_TTL_SECONDS)
-        except Exception as exc:
-            await mark_video_status(
-                bvid,
-                {
-                    "bvid": bvid,
-                    "download": "failed",
-                    "error": str(exc),
-                    "updated_at": now_iso(),
-                },
+            _run_ffmpeg(
+                ["-i", str(video_file), "-i", str(audio_file), "-c", "copy", str(output)]
             )
-            logger.error("%s 下载失败：%s", bvid, exc)
+            return
 
-        await update_lock_progress(idx + 1, len(batch))
+        durl_play = self.client.playurl(bvid, cid, fnval=1)
+        durl_list = durl_play.get("durl") or []
+        if not durl_list:
+            raise BiliError(f"视频无 DASH 流也无 durl 直链：{bvid}")
+        if len(durl_list) == 1:
+            self._download_file(durl_list[0]["url"], output)
+            return
 
-        if idx < len(batch) - 1:
-            # 在基础间隔上增加随机抖动，避免请求模式过于规律被 B 站风控识别
-            jitter = random.uniform(0, DOWNLOAD_INTERVAL_JITTER)
-            total_delay = DOWNLOAD_INTERVAL_SECONDS + jitter
-            logger.debug("等待 %.1f 秒后处理下一个视频", total_delay)
-            await asyncio.sleep(total_delay)
+        segments: list[tuple[str, Path]] = []
+        for index, segment in enumerate(durl_list, 1):
+            seg_file = tmp_dir / f"seg_{index:03d}.mp4"
+            segments.append((segment["url"], seg_file))
+        self._download_streams(segments)
+        concat_input = "|".join(str(dest) for _, dest in segments)
+        _run_ffmpeg(["-i", f"concat:{concat_input}", "-c", "copy", str(output)])
 
-
-async def async_main() -> None:
-    """消费 ready 队列并更新 Redis 状态。可单独运行也可由 API 服务触发。
-
-    执行模式由环境变量 DOWNLOAD_MODE 控制：
-      bg   （默认）：将下载包装为后台 asyncio task，本函数立即返回。
-      sync          ：原地等待全部下载完成再返回。
-    """
-    locked = await acquire_download_lock()
-    if not locked:
-        logger.info("已有下载任务在执行，跳过本次运行")
-        return
-
-    async def _task() -> None:
-        """实际下载逻辑，成功或异常后均释放锁。"""
-        try:
-            await process_ready_queue()
-        finally:
-            await release_download_lock()
-
-    if DOWNLOAD_MODE == "sync":
-        logger.info("下载模式：sync（同步）")
-        await _task()
-    else:
-        logger.info("下载模式：bg（后台）")
-        asyncio.create_task(_task())
-
-
-def main() -> None:
-    """CLI 入口：运行下载队列消费脚本。"""
-
-    async def _run() -> None:
-        try:
-            await async_main()
-            pending = [
-                t for t in asyncio.all_tasks() if t is not asyncio.current_task()
-            ]
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-        finally:
-            await r.aclose()
-
-    asyncio.run(_run())
-
-
-if __name__ == "__main__":
-    main()
+    def _download_file(self, url: str, dest: Path) -> None:
+        """下载单个媒体流，失败重试并使用 Range 续传已下载部分。"""
+        for attempt in range(1, self.DOWNLOAD_RETRIES + 1):
+            written = dest.stat().st_size if dest.exists() else 0
+            headers = {"Range": f"bytes={written}-"} if written else None
+            try:
+                with self._http.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code >= 400:
+                        # 4xx（408/429 除外）不可恢复，直接失败；5xx 等允许重试
+                        if resp.status_code < 500 and resp.status_code not in (408, 429):
+                            raise BiliError(
+                                f"下载失败 HTTP {resp.status_code}: {url}"
+                            )
+                        resp.raise_for_status()
+                    if written and resp.status_code != 206:
+                        written = 0
+                    with dest.open("ab" if written else "wb") as handle:
+                        for chunk in resp.iter_bytes(self.CHUNK_SIZE):
+                            if chunk:
+                                handle.write(chunk)
+                if dest.stat().st_size == 0:
+                    raise BiliError("下载到的文件为空")
+                return
+            except (httpx.HTTPError, OSError) as exc:
+                if attempt == self.DOWNLOAD_RETRIES:
+                    raise BiliError(f"下载失败：{exc}") from exc
+                wait = min(2**attempt, 10)
+                self._log(
+                    f"下载中断（{exc}），已下载 {written} 字节，"
+                    f"{wait} 秒后第 {attempt + 1} 次重试：{url[:100]}"
+                )
+                time.sleep(wait)
