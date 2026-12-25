@@ -272,7 +272,8 @@ def _parts_key(parts) -> str:
 
 class Downloader:
     DOWNLOAD_RETRIES = 10
-    CHUNK_SIZE = 64 * 1024
+    CHUNK_SIZE = 1024 * 1024
+    SHARD_MIN_PART = 1024 * 1024
 
     def __init__(
         self,
@@ -289,9 +290,10 @@ class Downloader:
         parts: str | int | list[int] | None = None,
         save_metadata: bool = False,
         save_cover: bool = False,
+        save_danmaku: bool = False,
         show_progress: bool = True,
-        shard_workers: int = 4,
-        shard_min_size: int = 8 * 1024 * 1024,
+        shard_workers: int = 8,
+        shard_min_size: int = 2 * 1024 * 1024,
         failures_file: str | Path | None = None,
     ) -> None:
         self.client = client
@@ -306,6 +308,7 @@ class Downloader:
         self.parts = parts
         self.save_metadata = bool(save_metadata)
         self.save_cover = bool(save_cover)
+        self.save_danmaku = bool(save_danmaku)
         self.show_progress = bool(show_progress)
         self.shard_workers = max(1, int(shard_workers))
         self.shard_min_size = max(0, int(shard_min_size))
@@ -319,9 +322,17 @@ class Downloader:
         self._log = progress or (lambda _msg: None)
         # 媒体直链由 playurl/动态接口签发，下载只带 UA 与 Referer，不携带登录 Cookie，
         # 避免跟随 CDN 重定向时把 Cookie 泄露到第三方域名。
+        # 下载连接池按“任务并发 × 分片并发 × 音视频双流”预留，避免批量下载时连接排队；
+        # 分片下载禁用 HTTP/2，保证各 Range 分片使用独立 TCP 连接并行传输。
+        pool_size = max(32, self.max_workers * max(2, self.shard_workers) * 2)
         self._http = create_http_client(
             dict(DEFAULT_HEADERS),
             httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
+            limits=httpx.Limits(
+                max_connections=pool_size,
+                max_keepalive_connections=pool_size,
+            ),
+            http2=False,
         )
 
     @classmethod
@@ -349,6 +360,7 @@ class Downloader:
             parts=config.parts,
             save_metadata=config.save_metadata,
             save_cover=config.save_cover,
+            save_danmaku=config.save_danmaku,
             show_progress=config.show_progress,
             shard_workers=config.shard_workers,
             shard_min_size=config.shard_min_size,
@@ -562,7 +574,7 @@ class Downloader:
             default_single
             and title
             and subject
-            and not (self.save_metadata or self.save_cover)
+            and not (self.save_metadata or self.save_cover or self.save_danmaku)
         ):
             target = self._target_path(subject, title, bvid, 1, "", False)
             if target.exists() and target.stat().st_size > 0:
@@ -598,6 +610,8 @@ class Downloader:
             )
             if target.exists() and target.stat().st_size > 0:
                 self._log(f"已存在，跳过：{target}")
+                if self.save_danmaku:
+                    self._save_danmaku(cid, target)
                 paths.append(target)
                 continue
             label = f"{bvid} P{page} {title}" if standalone else f"{bvid} {title}"
@@ -612,9 +626,33 @@ class Downloader:
                     self._download_video(bvid, cid, tmp_dir, temp_output)
                 shutil.move(str(temp_output), str(target))
             self._log(f"保存完成：{target}")
+            if self.save_danmaku:
+                self._save_danmaku(cid, target)
             paths.append(target)
         self._save_extras(info, subject, title)
         return paths
+
+    def _save_danmaku(self, cid: int, video_target: Path) -> None:
+        """下载视频对应弹幕 XML 到同目录（与视频同名 .xml），失败不阻断视频下载。"""
+        if not cid:
+            return
+        danmaku_path = self._ensure_inside(video_target.with_suffix(".xml"))
+        if danmaku_path.exists() and danmaku_path.stat().st_size > 0:
+            self._log(f"已存在，跳过弹幕：{danmaku_path}")
+            return
+        url = f"https://comment.bilibili.com/{cid}.xml"
+        danmaku_path.parent.mkdir(parents=True, exist_ok=True)
+        part = danmaku_path.with_name(danmaku_path.name + ".part")
+        try:
+            self._download_file(url, part)
+            part.replace(danmaku_path)
+            self._log(f"已保存弹幕：{danmaku_path}")
+        except Exception as exc:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._log(f"弹幕下载失败（忽略）：{exc}")
 
     def _save_extras(self, info: dict, subject: str, title: str) -> None:
         if not (self.save_metadata or self.save_cover):
@@ -906,38 +944,54 @@ class Downloader:
         if total is None or total < self.shard_min_size:
             self._download_file(url, dest)
             return
-        chunk = math.ceil(total / self.shard_workers)
+        # 分块数量约为并发数的 2 倍，避免单个慢连接拖住整体速度；
+        # 同时保证每块不小于 SHARD_MIN_PART，减少小文件请求开销。
+        shard_count = max(
+            1,
+            min(
+                self.shard_workers * 2,
+                math.ceil(total / self.SHARD_MIN_PART),
+            ),
+        )
+        chunk = math.ceil(total / shard_count)
         shards = [
             (
                 start,
                 min(total - 1, start + chunk - 1),
                 dest.with_name(dest.name + f".shard{index}"),
+                index,
             )
             for index, start in enumerate(range(0, total, chunk))
         ]
         if len(shards) <= 1:
             self._download_file(url, dest)
             return
-        self._log(f"开始分片下载（{len(shards)} 路，{total / 1048576:.1f} MB）：{dest}")
+        workers = min(self.shard_workers, len(shards))
+        self._log(
+            f"开始分片下载（{workers} 并发，{len(shards)} 块，"
+            f"{total / 1048576:.1f} MB）：{dest}"
+        )
         try:
-            with ThreadPoolExecutor(
-                max_workers=min(self.shard_workers, len(shards))
-            ) as pool:
-                futures = [
-                    pool.submit(self._download_segment, url, start, end, part)
-                    for start, end, part in shards
-                ]
-                for index, future in enumerate(futures, 1):
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(
+                        self._download_segment, url, start, end, part
+                    ): index
+                    for start, end, part, index in shards
+                }
+                completed = 0
+                for future in futures:
                     future.result()
-                    self._log(f"分片 {index}/{len(shards)} 完成")
+                    completed += 1
+                    self._log(f"分片 {completed}/{len(shards)} 完成")
             with dest.open("wb") as out:
-                for _, _, part in shards:
+                for _, _, part, _ in shards:
                     with part.open("rb") as src:
                         shutil.copyfileobj(src, out, length=1024 * 1024)
             if dest.stat().st_size != total:
                 raise BiliError("分片合并后文件大小不一致")
         finally:
-            for _, _, part in shards:
+            for _, _, part, _ in shards:
                 try:
                     part.unlink()
                 except OSError:

@@ -54,14 +54,19 @@ def create_http_client(
     timeout: httpx.Timeout,
     *,
     follow_redirects: bool = True,
+    limits: httpx.Limits | None = None,
+    http2: bool = True,
 ) -> httpx.Client:
     """创建复用连接池的客户端；安装 h2 时优先启用 HTTP/2。"""
     kwargs = {
         "headers": headers,
         "follow_redirects": follow_redirects,
         "timeout": timeout,
-        "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        "limits": limits
+        or httpx.Limits(max_connections=32, max_keepalive_connections=16),
     }
+    if not http2:
+        return httpx.Client(**kwargs)
     try:
         return httpx.Client(http2=True, **kwargs)
     except ImportError:

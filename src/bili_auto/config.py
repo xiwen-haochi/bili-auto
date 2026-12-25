@@ -25,10 +25,11 @@ class BiliConfig:
     parts: str | int | list[int] | None = None
     save_metadata: bool = False
     save_cover: bool = False
+    save_danmaku: bool = False
     show_progress: bool = True
     max_workers: int = 4
-    shard_workers: int = 4
-    shard_min_size: int = 8 * 1024 * 1024
+    shard_workers: int = 8
+    shard_min_size: int = 2 * 1024 * 1024
     failures_file: str | Path | None = None
     max_retries: int = 3
     cache_ttl: float = 60.0

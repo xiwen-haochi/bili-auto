@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 
-BOOL_KEYS = frozenset({"audio_only", "save_metadata", "save_cover", "progress"})
+BOOL_KEYS = frozenset(
+    {"audio_only", "save_metadata", "save_cover", "save_danmaku", "progress"}
+)
 INT_KEYS = frozenset({"shard_workers"})
 CONFIG_KEYS = (
     "out",
@@ -22,6 +24,7 @@ CONFIG_KEYS = (
     "audio_only",
     "save_metadata",
     "save_cover",
+    "save_danmaku",
     "progress",
 )
 

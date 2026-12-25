@@ -30,7 +30,8 @@ Bilibili API 客户端与本地下载工具，支持扫码登录、UP 主信息�
 - 清晰度、编码与音质选择：`--quality`、`--codec`、`--audio-quality`
 - 仅下载音频并保存为 `.m4a`：`--audio-only`
 - 视频本地下载：DASH 音视频流自动用 ffmpeg 合并，无 DASH 时自动回退 durl 直链/分段拼接，支持断点续传与失败重试
-- 大文件自动 Range 分片并发下载，支持分片数配置
+- 大文件自动 Range 分片并发下载，支持分片数配置（默认 8 并发，动态分块均衡）
+- 可选下载弹幕 XML（`--save-danmaku`，默认不下载）
 - 下载进度显示、批量并发、DASH 音视频并行、durl 分段并行，已存在文件直接跳过
 - 下载失败自动记录到本地失败文件，支持 `--retry-failed` 重试
 - 可选保存视频元数据 `.info.json` 与封面图
@@ -181,8 +182,11 @@ bili --audio-only download BV1234567890
 # 保存元数据与封面
 bili --save-metadata --save-cover download BV1234567890
 
-# 分片并发数（默认 4，1 表示关闭分片）
-bili --shard-workers 4 download BV1234567890
+# 同时保存弹幕 XML（默认不下载）
+bili --save-danmaku download BV1234567890
+
+# 分片并发数（默认 8，1 表示关闭分片）
+bili --shard-workers 8 download BV1234567890
 
 # 关闭进度显示
 bili --no-progress download BV1234567890
@@ -238,7 +242,7 @@ bili config get quality
 bili config unset audio_only
 ```
 
-可配置项：`out`、`ffmpeg`、`quality`、`codec`、`audio_quality`、`parts`、`shard_workers`、`audio_only`、`save_metadata`、`save_cover`、`progress`。
+可配置项：`out`、`ffmpeg`、`quality`、`codec`、`audio_quality`、`parts`、`shard_workers`、`audio_only`、`save_metadata`、`save_cover`、`save_danmaku`、`progress`。
 
 优先级：命令行参数 > 进程环境变量 / 当前目录 `.env` > 配置文件 > 默认值。
 
@@ -257,8 +261,9 @@ bili config unset audio_only
 | `--part PART` | 分 P：`all`、`1`、`1,2,3`、`1-3`，默认只下载第 1 P |
 | `--save-metadata` | 下载视频时保存 `.info.json` 元数据，支持 `--no-save-metadata` |
 | `--save-cover` | 下载视频时保存封面图，支持 `--no-save-cover` |
+| `--save-danmaku` | 下载视频时保存同名 `.xml` 弹幕文件，默认不下载；支持 `--no-save-danmaku` |
 | `--progress` | 显示下载进度，支持 `--no-progress` |
-| `--shard-workers N` | 大文件分片下载并发数，1 表示关闭分片，默认 4 |
+| `--shard-workers N` | 大文件分片下载并发数，1 表示关闭分片，默认 8 |
 | `--version` | 显示版本号 |
 
 `download` 命令额外支持 `--retry-failed`。
@@ -287,9 +292,10 @@ config = BiliConfig(
     parts=None,
     save_metadata=False,
     save_cover=False,
+    save_danmaku=False,
     show_progress=True,
     max_workers=4,
-    shard_workers=4,
+    shard_workers=8,
     failures_file="./downloads/.failures.json",
     max_retries=3,
     cache_ttl=60.0,
@@ -451,7 +457,7 @@ with BiliClient("SESSDATA=...; bili_jct=...") as client:
         progress=print,
         ffmpeg_path="/opt/homebrew/bin/ffmpeg",  # 可显式指定 ffmpeg 路径
         max_workers=4,
-        shard_workers=4,
+        shard_workers=8,
         quality="1080p",
         codec="avc",
         audio_quality="high",
@@ -459,6 +465,7 @@ with BiliClient("SESSDATA=...; bili_jct=...") as client:
         parts=None,
         save_metadata=True,
         save_cover=True,
+        save_danmaku=True,
         show_progress=True,
         failures_file="./downloads/.failures.json",  # 显式指定后才会持久化失败记录
     ) as dl:
@@ -515,6 +522,7 @@ downloads/
 │   ├── 视频标题.m4a                 # --audio-only 音频
 │   ├── 视频标题.info.json           # --save-metadata
 │   ├── 视频标题.jpg                 # --save-cover
+│   ├── 视频标题.xml                 # --save-danmaku 弹幕
 │   └── 动态ID_标题[_序号].jpg
 ```
 
@@ -540,6 +548,7 @@ downloads/
 | `BILI_PARTS` | 默认分 P 选择 |
 | `BILI_SAVE_METADATA` | 默认是否保存元数据（布尔值） |
 | `BILI_SAVE_COVER` | 默认是否保存封面（布尔值） |
+| `BILI_SAVE_DANMAKU` | 默认是否保存弹幕 XML（布尔值，默认 false） |
 | `BILI_PROGRESS` | 默认是否显示进度（布尔值） |
 | `BILI_SHARD_WORKERS` | 默认分片下载并发数 |
 
@@ -550,7 +559,8 @@ downloads/
 - 搜索接口已内置自动补充 buvid 指纹、请求间隔控制和指数退避重试；如仍遇到 412/风控，可稍后重试或使用登录 Cookie。
 - 相同搜索参数的查询结果默认缓存 60 秒，可通过 `BiliClient(cache_ttl=0)` 关闭，通过 `max_retries=0` 关闭自动重试。
 - 下载默认并发数为 4，可通过 `Downloader(..., max_workers=4)` 调整；媒体下载请求不携带登录 Cookie。
-- 大文件分片下载默认 4 路，可通过 `--shard-workers` 或 `Downloader(..., shard_workers=...)` 调整；设为 1 可关闭分片。
+- 大文件分片下载默认 8 路并发，按约 1MB 最小分块动态切分均衡负载（总大小低于 2MB 时走单连接），可通过 `--shard-workers` 或 `Downloader(..., shard_workers=...)` 调整；设为 1 可关闭分片。
+- 弹幕下载失败不会影响视频下载，仅记录日志；某些视频没有弹幕时不会生成 `.xml`。
 - 下载高清晰度视频通常需要登录 Cookie；ffmpeg 缺失时 DASH 合并、仅音频转封装会报错。
 - 批量下载失败的任务记录在下载目录的 `.failures.json`，成功重试后会自动移除；也可通过 `Downloader(..., failures_file=...)` 自定义路径。
 

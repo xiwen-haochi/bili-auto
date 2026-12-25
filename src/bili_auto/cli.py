@@ -58,6 +58,7 @@ def make_downloader(args, client: BiliClient) -> Downloader:
         parts=args.part,
         save_metadata=args.save_metadata,
         save_cover=args.save_cover,
+        save_danmaku=args.save_danmaku,
         show_progress=args.progress,
         shard_workers=args.shard_workers,
         failures_file=Path(args.out) / ".failures.json",
@@ -290,6 +291,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="下载视频时保存封面图",
     )
     parser.add_argument(
+        "--save-danmaku",
+        action=argparse.BooleanOptionalAction,
+        default=_bool_setting("save_danmaku", "BILI_SAVE_DANMAKU", False),
+        help="下载视频时保存同名弹幕 XML（默认不下载）",
+    )
+    parser.add_argument(
         "--progress",
         action=argparse.BooleanOptionalAction,
         default=_bool_setting("progress", "BILI_PROGRESS", True),
@@ -298,8 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--shard-workers",
         type=int,
-        default=_int_setting("shard_workers", "BILI_SHARD_WORKERS", 4),
-        help="大文件分片下载并发数，1 表示关闭分片，默认 4",
+        default=_int_setting("shard_workers", "BILI_SHARD_WORKERS", 8),
+        help="大文件分片下载并发数，1 表示关闭分片，默认 8",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
