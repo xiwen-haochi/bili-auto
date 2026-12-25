@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -274,6 +274,8 @@ class Downloader:
     DOWNLOAD_RETRIES = 10
     CHUNK_SIZE = 1024 * 1024
     SHARD_MIN_PART = 1024 * 1024
+    SHARD_TARGET_SIZE = 4 * 1024 * 1024
+    SHARD_MAX_PARTS = 128
 
     def __init__(
         self,
@@ -809,15 +811,17 @@ class Downloader:
     # 视频 / 音频流下载
     # -----------------------------
     def _download_streams(self, streams: list[tuple[str, Path]]) -> None:
+        labels = {"video.m4s": "视频", "audio.m4s": "音频", "source.mp4": "视频"}
         if len(streams) == 1:
             url, dest = streams[0]
-            self._download_media(url, dest)
+            self._download_media(url, dest, labels.get(dest.name, ""))
             return
         with ThreadPoolExecutor(
             max_workers=min(self.max_workers, len(streams))
         ) as pool:
             futures = [
-                pool.submit(self._download_media, url, dest) for url, dest in streams
+                pool.submit(self._download_media, url, dest, labels.get(dest.name, ""))
+                for url, dest in streams
             ]
             for future in futures:
                 future.result()
@@ -843,7 +847,7 @@ class Downloader:
             audio_file = tmp_dir / "audio.m4s"
             self._download_streams(
                 [(video_url, video_file), (audio_url, audio_file)]
-            )
+            )  # 两路在各自线程中同时下载，日志会带 [视频]/[音频] 前缀
             _run_ffmpeg(
                 self.ffmpeg_path,
                 ["-i", str(video_file), "-i", str(audio_file), "-c", "copy", str(output)],
@@ -855,7 +859,7 @@ class Downloader:
         if not durl_list:
             raise BiliError(f"视频无 DASH 流也无 durl 直链：{bvid}")
         if len(durl_list) == 1:
-            self._download_media(durl_list[0]["url"], output)
+            self._download_media(durl_list[0]["url"], output, "视频")
             return
 
         segments: list[tuple[str, Path]] = []
@@ -894,7 +898,7 @@ class Downloader:
             if not audio_url:
                 raise BiliError(f"无法解析音频下载地址：{bvid}")
             audio_file = tmp_dir / "audio.m4s"
-            self._download_media(audio_url, audio_file)
+            self._download_media(audio_url, audio_file, "音频")
             self._extract_audio(audio_file, output)
             return
 
@@ -904,7 +908,7 @@ class Downloader:
             raise BiliError(f"视频无音频流也无 durl 直链：{bvid}")
         source = tmp_dir / "source.mp4"
         if len(durl_list) == 1:
-            self._download_media(durl_list[0]["url"], source)
+            self._download_media(durl_list[0]["url"], source, "视频")
         else:
             segments: list[tuple[str, Path]] = []
             for index, segment in enumerate(durl_list, 1):
@@ -934,8 +938,9 @@ class Downloader:
         except (httpx.HTTPError, ValueError):
             return None
 
-    def _download_media(self, url: str, dest: Path) -> None:
+    def _download_media(self, url: str, dest: Path, label: str = "") -> None:
         """下载媒体流文件；较大文件自动走 Range 分片并发下载。"""
+        prefix = f"[{label}] " if label else ""
         dest.parent.mkdir(parents=True, exist_ok=True)
         if self.shard_workers <= 1 or (dest.exists() and dest.stat().st_size > 0):
             self._download_file(url, dest)
@@ -944,14 +949,13 @@ class Downloader:
         if total is None or total < self.shard_min_size:
             self._download_file(url, dest)
             return
-        # 分块数量约为并发数的 2 倍，避免单个慢连接拖住整体速度；
-        # 同时保证每块不小于 SHARD_MIN_PART，减少小文件请求开销。
-        shard_count = max(
-            1,
-            min(
-                self.shard_workers * 2,
-                math.ceil(total / self.SHARD_MIN_PART),
-            ),
+        # 目标块大小 4MB，且不少于并发数，避免单个慢分片拖住整体；
+        # 同时每块不小于 SHARD_MIN_PART，控制小文件请求数量。
+        max_by_min = max(1, math.ceil(total / self.SHARD_MIN_PART))
+        target_count = math.ceil(total / self.SHARD_TARGET_SIZE)
+        shard_count = min(
+            self.SHARD_MAX_PARTS,
+            max(1, min(max_by_min, max(self.shard_workers, target_count))),
         )
         chunk = math.ceil(total / shard_count)
         shards = [
@@ -968,28 +972,40 @@ class Downloader:
             return
         workers = min(self.shard_workers, len(shards))
         self._log(
-            f"开始分片下载（{workers} 并发，{len(shards)} 块，"
+            f"{prefix}开始分片下载（{workers} 并发，{len(shards)} 块，"
             f"{total / 1048576:.1f} MB）：{dest}"
         )
+        started_at = time.monotonic()
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
+                futures = [
                     pool.submit(
-                        self._download_segment, url, start, end, part
-                    ): index
-                    for start, end, part, index in shards
-                }
+                        self._download_segment, url, start, end, part, prefix
+                    )
+                    for start, end, part, _ in shards
+                ]
                 completed = 0
-                for future in futures:
+                step = max(1, len(shards) // 10)
+                for future in as_completed(futures):
                     future.result()
                     completed += 1
-                    self._log(f"分片 {completed}/{len(shards)} 完成")
+                    if completed == len(shards) or completed % step == 0:
+                        percent = completed * 100 / len(shards)
+                        self._log(
+                            f"{prefix}分片 {completed}/{len(shards)} 完成"
+                            f"（{percent:.0f}%）"
+                        )
             with dest.open("wb") as out:
                 for _, _, part, _ in shards:
                     with part.open("rb") as src:
                         shutil.copyfileobj(src, out, length=1024 * 1024)
             if dest.stat().st_size != total:
                 raise BiliError("分片合并后文件大小不一致")
+            elapsed = max(time.monotonic() - started_at, 0.001)
+            self._log(
+                f"{prefix}分片下载完成：{total / 1048576:.1f} MB，"
+                f"耗时 {elapsed:.1f}s（平均 {total / elapsed / 1048576:.1f} MB/s）"
+            )
         finally:
             for _, _, part, _ in shards:
                 try:
@@ -997,7 +1013,14 @@ class Downloader:
                 except OSError:
                     pass
 
-    def _download_segment(self, url: str, start: int, end: int, dest: Path) -> None:
+    def _download_segment(
+        self,
+        url: str,
+        start: int,
+        end: int,
+        dest: Path,
+        label: str = "",
+    ) -> None:
         expected = end - start + 1
         if dest.exists() and dest.stat().st_size == expected:
             return
@@ -1028,7 +1051,12 @@ class Downloader:
             except (httpx.HTTPError, OSError) as exc:
                 if attempt == self.DOWNLOAD_RETRIES:
                     raise BiliError(f"分片下载失败：{exc}") from exc
-                time.sleep(min(2**attempt, 10))
+                wait = min(2**attempt, 10)
+                self._log(
+                    f"{label}分片重试（{dest.name}，已下载 {written} 字节，"
+                    f"{wait}s 后第 {attempt + 1} 次）：{exc}"
+                )
+                time.sleep(wait)
         raise BiliError("分片下载失败")
 
     def _download_file(self, url: str, dest: Path) -> None:
