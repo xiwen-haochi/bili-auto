@@ -97,6 +97,7 @@ FAV_DELETE_URL = f"{API}/x/v3/fav/resource/batch-del"
 SEASONS_SERIES_LIST_URL = f"{API}/x/polymer/web-space/seasons_series_list"
 SEASON_ARCHIVES_URL = f"{API}/x/polymer/web-space/seasons_archives_list"
 LIVE_ROOM_URL = f"{LIVE_API}/room/v1/Room/getRoomInfoOld"
+FOLLOWINGS_URL = f"{API}/x/relation/followings"
 FINGERPRINT_URL = f"{API}/x/frontend/finger/spi"
 
 
@@ -455,6 +456,57 @@ class BiliClient:
             "uname": data.get("uname", ""),
             "level": level,
             "face": data.get("face", ""),
+        }
+
+    def followings(self, limit: int = 0) -> dict:
+        """获取当前账号关注的 UP 主列表，limit=0 表示全部。"""
+        acc = self.account()
+        users: list[dict] = []
+        total = 0
+        page = 1
+        page_size = 50
+        while True:
+            data = (
+                self._get(
+                    FOLLOWINGS_URL,
+                    {
+                        "vmid": acc["mid"],
+                        "pn": page,
+                        "ps": page_size,
+                        "order": "desc",
+                        "order_type": "attention",
+                        "platform": "web",
+                    },
+                    sign=True,
+                    action="获取关注列表",
+                ).get("data")
+                or {}
+            )
+            group = data.get("list") or []
+            total = _to_int(data.get("total")) or total
+            if not group:
+                break
+            for item in group:
+                users.append(
+                    {
+                        "mid": _to_int(item.get("mid")),
+                        "uname": item.get("uname") or "",
+                        "face": item.get("face") or "",
+                        "sign": item.get("sign") or "",
+                        "mtime": _to_int(item.get("mtime")),
+                    }
+                )
+            if limit > 0 and len(users) >= limit:
+                users = users[:limit]
+                break
+            if total and len(users) >= total:
+                break
+            page += 1
+        return {
+            "mid": acc["mid"],
+            "uname": acc["uname"],
+            "total": total or len(users),
+            "users": users,
         }
 
     def qr_login(

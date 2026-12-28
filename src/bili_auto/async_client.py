@@ -29,6 +29,7 @@ from .client import (
     FAV_DELETE_URL,
     FAV_RESOURCE_URL,
     FINGERPRINT_URL,
+    FOLLOWINGS_URL,
     LIVE_ROOM_URL,
     NAV_URL,
     PLAYURL_URL,
@@ -690,6 +691,56 @@ class AsyncBiliClient:
                 raise BiliError(f"获取播放地址失败：{resp.get('message') or resp}")
             await asyncio.sleep(5 * attempt)
         raise BiliError("获取播放地址失败")
+
+    async def followings(self, limit: int = 0) -> dict:
+        """获取当前账号关注的 UP 主列表，limit=0 表示全部。"""
+        acc = await self.account()
+        users: list[dict] = []
+        total = 0
+        page = 1
+        page_size = 50
+        while True:
+            data = (
+                await self._get(
+                    FOLLOWINGS_URL,
+                    {
+                        "vmid": acc["mid"],
+                        "pn": page,
+                        "ps": page_size,
+                        "order": "desc",
+                        "order_type": "attention",
+                        "platform": "web",
+                    },
+                    sign=True,
+                    action="获取关注列表",
+                )
+            ).get("data") or {}
+            group = data.get("list") or []
+            total = _to_int(data.get("total")) or total
+            if not group:
+                break
+            for item in group:
+                users.append(
+                    {
+                        "mid": _to_int(item.get("mid")),
+                        "uname": item.get("uname") or "",
+                        "face": item.get("face") or "",
+                        "sign": item.get("sign") or "",
+                        "mtime": _to_int(item.get("mtime")),
+                    }
+                )
+            if limit > 0 and len(users) >= limit:
+                users = users[:limit]
+                break
+            if total and len(users) >= total:
+                break
+            page += 1
+        return {
+            "mid": acc["mid"],
+            "uname": acc["uname"],
+            "total": total or len(users),
+            "users": users,
+        }
 
     async def fav_folders(self) -> list[dict]:
         acc = await self.account()

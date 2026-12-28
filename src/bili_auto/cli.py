@@ -319,6 +319,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_sub("login", help="扫码登录，Cookie 保存到本地文件")
     add_sub("account", help="检查 Cookie 并输出当前登录账号")
 
+    p = add_sub("followings", help="列出当前账号关注的 UP 主")
+    p.add_argument("--limit", type=int, default=0, help="最多返回条数，0 不限制（默认 0）")
+
     p = add_sub("up", help="查询 UP 主信息，可选查询其投稿视频")
     p.add_argument("mid", type=int, help="UP 主 UID")
     p.add_argument("keyword", nargs="?", default="", help="按关键词搜索投稿视频")
@@ -433,6 +436,11 @@ def cmd_login(args) -> dict:
 def cmd_account(args) -> dict:
     with BiliClient(args.cookie) as client:
         return client.account()
+
+
+def cmd_followings(args) -> dict:
+    with BiliClient(args.cookie) as client:
+        return client.followings(args.limit)
 
 
 def cmd_up(args) -> dict:
@@ -673,6 +681,19 @@ def render_login(data: dict, args) -> None:
 
 def render_account(data: dict, args) -> None:
     print(f"登录账号：{data['uname']}（UID {data['mid']}）")
+
+
+def render_followings(data: dict, args) -> None:
+    users = data["users"]
+    print(
+        f"账号：{data['uname']}（mid={data['mid']}） "
+        f"关注 UP 主：共 {data['total']} 个，列出 {len(users)} 个"
+    )
+    for idx, user in enumerate(users, 1):
+        print(f"{idx}. {user['uname']}（UID {user['mid']}）")
+        print(f"   头像：{user['face']}")
+        if user.get("sign"):
+            print(f"   签名：{user['sign']}")
 
 
 def _print_up_info(info: dict) -> None:
@@ -934,6 +955,7 @@ def render_config(data: dict, args) -> None:
 _COMMANDS = {
     "login": (cmd_login, render_login),
     "account": (cmd_account, render_account),
+    "followings": (cmd_followings, render_followings),
     "up": (cmd_up, render_up),
     "up-info": (cmd_up_info, render_up_info),
     "up_info": (cmd_up_info, render_up_info),

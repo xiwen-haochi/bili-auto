@@ -195,6 +195,16 @@ bili --no-progress download BV1234567890
 bili download --retry-failed
 ```
 
+### 关注列表
+
+```bash
+# 列出自己关注的 UP 主（自动翻页，默认全部）
+bili followings
+
+# 只列出前 20 个
+bili followings --limit 20
+```
+
 ### 收藏夹与合集
 
 ```bash
